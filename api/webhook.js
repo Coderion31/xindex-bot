@@ -143,10 +143,13 @@ export default async function handler(req, res) {
       for (const k in pages) { if (pages[k] && pages[k].extract) { extract = pages[k].extract; break; } }
 
       // Короткий ответ, но не обрываем на полуслове — по предложениям
+      function stripDiacritics(s) {
+        return String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+      }
       const wikiLink = "https://ru.wikipedia.org/wiki/" + encodeURIComponent(topTitle.replace(/ /g, "_"));
-      let answer = "<b>" + escapeHtml(topTitle) + "</b>\n";
+      let answer = "<b>" + escapeHtml(stripDiacritics(topTitle)) + "</b>\n";
       if (extract) {
-        const clean = extract.trim().replace(/\s+/g, " ");
+        const clean = stripDiacritics(extract.trim().replace(/\s+/g, " "));
         // Разбиваем на предложения (сохраняя знаки препинания)
         const sentences = clean.match(/[^.!?]+[.!?]+/g) || [clean];
         let picked = "";
