@@ -142,13 +142,28 @@ export default async function handler(req, res) {
       let extract = "";
       for (const k in pages) { if (pages[k] && pages[k].extract) { extract = pages[k].extract; break; } }
 
-      // Короткий ответ
+      // Короткий ответ, но не обрываем на полуслове — по предложениям
       const wikiLink = "https://ru.wikipedia.org/wiki/" + encodeURIComponent(topTitle.replace(/ /g, "_"));
       let answer = "<b>" + escapeHtml(topTitle) + "</b>\n";
       if (extract) {
-        const short = extract.trim().replace(/\s+/g, " ");
-        answer += escapeHtml(short).slice(0, 300);
-        if (short.length > 300) answer += "…";
+        const clean = extract.trim().replace(/\s+/g, " ");
+        // Разбиваем на предложения (сохраняя знаки препинания)
+        const sentences = clean.match(/[^.!?]+[.!?]+/g) || [clean];
+        let picked = "";
+        for (const s of sentences) {
+          const candidate = (picked ? picked + " " : "") + s.trim();
+          if (candidate.length <= 320) {
+            picked = candidate;
+          } else {
+            break;
+          }
+        }
+        if (!picked) {
+          // Очень длинное первое предложение — режем в его пределах по слову
+          picked = clean.slice(0, 300).replace(/\s+\S*$/, "");
+        }
+        answer += escapeHtml(picked);
+        if (clean.length > picked.length) answer += "…";
       } else {
         answer += escapeHtml(wikiLink);
       }
