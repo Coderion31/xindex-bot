@@ -154,7 +154,6 @@ export default async function handler(req, res) {
       } else {
         answer += "Короткого описания нет, но вот страница: " + wikiLink;
       }
-      answer += "\n\nИсточник: " + wikiLink;
 
       // 4) Отправляем вторым отдельным сообщением
       await tgSend({ text: answer });
