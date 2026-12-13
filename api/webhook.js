@@ -12,6 +12,40 @@ export default async function handler(req, res) {
     const setupKey = typeof req.query === "object" && req.query ? (req.query.setup || "") : "";
     const expected = process.env.BOT_WEBHOOK_SECRET || "";
     if (setupKey && expected && setupKey === expected) {
+      if (req.query && req.query.testnova) {
+        try {
+          const q = req.query.testnova;
+          const enc = encodeURIComponent(q);
+          const searchRes = await fetch(
+            "https://ru.wikipedia.org/w/api.php?action=query&list=search&srsearch=" + enc +
+            "&srlimit=3&format=json&origin=*&utf8=1",
+            { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
+          );
+          const searchJson = await searchRes.json();
+          const hits = searchJson && searchJson.query && searchJson.query.search ? searchJson.query.search : [];
+          if (!hits.length) { res.status(200).json({ ok: true, found: 0 }); return; }
+          const topTitle = hits[0].title;
+          const extractRes = await fetch(
+            "https://ru.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=" +
+            encodeURIComponent(topTitle) + "&format=json&origin=*&utf8=1&exintro=1&exlimit=1",
+            { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
+          );
+          const extractJson = await extractRes.json();
+          const pages = extractJson && extractJson.query && extractJson.query.pages ? extractJson.query.pages : {};
+          let extract = "";
+          for (const k in pages) { if (pages[k] && pages[k].extract) { extract = pages[k].extract; break; } }
+          res.status(200).json({
+            ok: true,
+            query: q,
+            top: topTitle,
+            snippet: extract.trim().slice(0, 400)
+          });
+          return;
+        } catch (e) {
+          res.status(502).json({ ok: false, error: String(e && e.message || e) });
+          return;
+        }
+      }
       try {
         const base = "https://api.telegram.org/bot" + TELEGRAM_TOKEN;
         const u = new URL(base + "/setWebhook");
@@ -19,7 +53,13 @@ export default async function handler(req, res) {
         const r = await fetch(u.toString(), { method: "POST" });
         const j = await r.json();
         const info = await (await fetch(base + "/getWebhookInfo")).json();
-        res.status(200).json({ set: j, info: info && info.result ? { url: info.result.url, pending: info.result.pending_update_count } : null });
+        let me = null;
+        try { me = await (await fetch(base + "/getMe")).json(); } catch (e) { me = { error: String(e) }; }
+        res.status(200).json({
+          set: j,
+          info: info && info.result ? { url: info.result.url, pending: info.result.pending_update_count, last_error: info.result.last_error_message || null } : null,
+          bot: me && me.result ? { username: me.result.username, name: me.result.first_name, id: me.result.id } : me
+        });
         return;
       } catch (e) {
         res.status(502).json({ ok: false, error: String(e && e.message || e) });
@@ -42,6 +82,11 @@ export default async function handler(req, res) {
     (update.message && update.message.chat && update.message.chat.id) ||
     (update.callback_query && update.callback_query.message && update.callback_query.message.chat && update.callback_query.message.chat.id);
 
+  if (!chatId) {
+    res.status(200).json({ ok: true });
+    return;
+  }
+
   const inlineKeyboard = {
     inline_keyboard: [
       [
@@ -52,17 +97,93 @@ export default async function handler(req, res) {
     ]
   };
 
-  const sendOpts = {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      chat_id: chatId,
-      parse_mode: "HTML",
-      reply_markup: inlineKeyboard
-    })
-  };
+  async function tgSend(extra) {
+    const r = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendMessage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.assign({ chat_id: chatId, parse_mode: "HTML" }, extra))
+    });
+    return r.json();
+  }
 
+  // ---------- /NovaAI <запрос> : поиск по Википедии ----------
+  async function handleNova(text) {
+    const m = text.match(/^\/novaai(?:\s+([\s\S]+))?$/i);
+    if (!m) return null;
+    const query = m[1] ? m[1].trim() : "";
+    if (!query) {
+      await tgSend({ text: "Напиши вопрос после команды.\nПример: /NovaAI холодная война" });
+      return { ok: true };
+    }
+
+    // 1) «Ищу...»
+    const searching = await tgSend({ text: "Ищу: " + query });
+
+    try {
+      // 2) Поиск по Википедии
+      const enc = encodeURIComponent(query);
+      const searchRes = await fetch(
+        "https://ru.wikipedia.org/w/api.php?action=query&list=search&srsearch=" + enc +
+        "&srlimit=3&format=json&origin=*&utf8=1",
+        { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
+      );
+      const searchJson = await searchRes.json();
+      const hits = searchJson && searchJson.query && searchJson.query.search ? searchJson.query.search : [];
+      if (!hits.length) {
+        await tgSend({ text: "Ничего не нашёл по запросу: " + query + ".\nПопробуй другую формулировку." });
+        return { ok: true };
+      }
+
+      const topTitle = hits[0].title;
+      const extractRes = await fetch(
+        "https://ru.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=" +
+        encodeURIComponent(topTitle) + "&format=json&origin=*&utf8=1&exintro=1&exlimit=1",
+        { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
+      );
+      const extractJson = await extractRes.json();
+      const pages = extractJson && extractJson.query && extractJson.query.pages ? extractJson.query.pages : {};
+      let extract = "";
+      for (const k in pages) { if (pages[k] && pages[k].extract) { extract = pages[k].extract; break; } }
+
+      // 3) Собираем ответ
+      const wikiLink = "https://ru.wikipedia.org/wiki/" + encodeURIComponent(topTitle.replace(/ /g, "_"));
+      let answer = "<b>" + escapeHtml(topTitle) + "</b>\n\n";
+      if (extract) {
+        answer += escapeHtml(extract.trim()).slice(0, 1200);
+        if (extract.trim().length > 1200) answer += "…";
+      } else {
+        answer += "Короткого описания нет, но вот страница: " + wikiLink;
+      }
+      answer += "\n\nИсточник: " + wikiLink;
+
+      // 4) Отправляем вторым отдельным сообщением
+      await tgSend({ text: answer });
+      return { ok: true };
+    } catch (e) {
+      const fallback = "Ошибка при поиске: " + String(e && e.message || e);
+      await tgSend({ text: fallback }).catch(function () { return null; });
+      return { ok: true };
+    }
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;");
+  }
+
+  // ---------- Маршрутизация ----------
   let text = "";
+  if (update.message && update.message.text) {
+    const nova = await handleNova(update.message.text);
+    if (nova) {
+      res.status(200).json({ ok: true });
+      return;
+    }
+  }
+
   if (update.message && update.message.text === "/start") {
     text =
       "👋 <b>Добро пожаловать в XINDEX Bot!</b>\n\n" +
@@ -79,20 +200,25 @@ export default async function handler(req, res) {
   } else if (update.message && update.message.text) {
     text =
       "Привет! Я бот XINDEX.\n\n" +
-      "Я умею показывать наши сервисы — жми кнопки ниже, а лучше начни с /start 🙂";
+      "Команды:\n" +
+      "/start — приветствие и наши сервисы\n" +
+      "/NovaAI <вопрос> — я найду ответ (например: /NovaAI холодная война)";
   } else {
     res.status(200).json({ ok: true });
     return;
   }
 
   try {
-    sendOpts.body = JSON.stringify({
-      chat_id: chatId,
-      text,
-      parse_mode: "HTML",
-      reply_markup: inlineKeyboard
+    const r = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendMessage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        text,
+        parse_mode: "HTML",
+        reply_markup: inlineKeyboard
+      })
     });
-    const r = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendMessage", sendOpts);
     const j = await r.json();
     res.status(200).json({ ok: true, sent: j.ok });
   } catch (e) {
