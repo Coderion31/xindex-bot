@@ -9,6 +9,23 @@ export default async function handler(req, res) {
   }
 
   if (req.method === "GET") {
+    const setupKey = typeof req.query === "object" && req.query ? (req.query.setup || "") : "";
+    const expected = process.env.BOT_WEBHOOK_SECRET || "";
+    if (setupKey && expected && setupKey === expected) {
+      try {
+        const base = "https://api.telegram.org/bot" + TELEGRAM_TOKEN;
+        const u = new URL(base + "/setWebhook");
+        u.searchParams.set("url", "https://" + (req.headers && req.headers.host || "") + "/api/webhook");
+        const r = await fetch(u.toString(), { method: "POST" });
+        const j = await r.json();
+        const info = await (await fetch(base + "/getWebhookInfo")).json();
+        res.status(200).json({ set: j, info: info && info.result ? { url: info.result.url, pending: info.result.pending_update_count } : null });
+        return;
+      } catch (e) {
+        res.status(502).json({ ok: false, error: String(e && e.message || e) });
+        return;
+      }
+    }
     res.status(200).send("XINDEX Bot webhook is running.");
     return;
   }
