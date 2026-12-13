@@ -279,44 +279,61 @@ async function sendAudioByName(chatKey, name) {
     }
     await tgSend({ text: "Ищу: " + q }).catch(function () { return null; });
     try {
-      // 1) Ищем в Wikimedia Commons (свободные аудиофайлы)
-      let found = await commonsFind(q);
-      if (!found) {
-        // 2) Фолбэк: Internet Archive (миллионы аудио, включая релакс)
-        found = await archiveFind(q);
-      }
-      if (!found) {
-        await tgSend({ text: "Не нашёл аудио по запросу: " + q + ".\nПопробуй другое название или английское: например /NovaAI Music relaxing music" });
+      // 1) Ищем в Wikimedia Commons, 2) фолбэк Internet Archive
+      let candidates = await commonsFind(q);
+      if (!candidates || !candidates.length) candidates = await archiveFind(q);
+      if (!candidates || !candidates.length) {
+        await tgSend({ text: "Не нашёл аудио по запросу: " + q + ".\nПопробуй другое название (лучше по-английски): например /NovaAI Music relaxing music" });
         return;
       }
-      // 3) Отправляем по URL. Если >50 МБ или недоступно — кидаем ссылку
-      const sendR = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendAudio", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: String(chatKey),
-          audio: found.url,
-          title: found.title || q,
-          performer: found.source || "Internet Archive"
-        })
-      }).catch(function () { return null; });
-      if (sendR && sendR.ok === false) {
-        const ej = await sendR.json();
-        const detail = ej && ej.description ? ej.description : "";
-        await tgSend({ text: "Не смог отправить аудио (" + detail + "). Но вот оно: " + found.url });
+      // 3) Скачиваем файл и загружаем в Telegram multipart-ом; пробуем по очереди
+      const MAX = 25 * 1024 * 1024; // 25 МБ — безопасно для serverless и лимита Telegram
+      let lastErr = "";
+      for (const cand of candidates) {
+        try {
+          const audioResp = await fetch(cand.url, {
+            headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" },
+            redirect: "follow"
+          });
+          if (!audioResp || !audioResp.ok) { lastErr = "HTTP " + (audioResp && audioResp.status); continue; }
+          const blob = await audioResp.blob();
+          if (!blob || blob.size === 0) { lastErr = "empty file"; continue; }
+          if (blob.size > MAX) { lastErr = "too big (" + Math.round(blob.size / 1048576) + " МБ)"; continue; }
+          const ext = cand.title.match(/\.([a-zA-Z0-9]+)$/) ? cand.title.match(/\.([a-zA-Z0-9]+)$/)[1].toLowerCase() : "mp3";
+          const filename = "audio_1." + (["mp3", "ogg", "oga", "opus", "wav", "flac", "m4a"].indexOf(ext) !== -1 ? ext : "mp3");
+          const fd = new FormData();
+          fd.append("chat_id", String(chatKey));
+          fd.append("title", cand.title || q);
+          fd.append("performer", cand.source || "Internet Archive");
+          fd.append("audio", blob, filename);
+          const sendR = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendAudio", {
+            method: "POST",
+            body: fd
+          }).catch(function () { return null; });
+          const sj = sendR ? await sendR.json().catch(function () { return null; }) : null;
+          if (sj && sj.ok) {
+            return; // отправлено
+          }
+          lastErr = (sj && sj.description) || "unknown";
+        } catch (e) {
+          lastErr = String(e && e.message || e);
+        }
       }
+      // 4) Не удалось отправить ни один файл — кидаем ссылку на первый
+      await tgSend({ text: "Не смог отправить аудиофайл (" + lastErr + "). Но вот оно: " + candidates[0].url });
     } catch (e) {
       await tgSend({ text: "Ошибка при поиске: " + String(e && e.message || e) }).catch(function () { return null; });
     }
   }
 
-  // Поиск аудиофайла в Wikimedia Commons
+  // Поиск аудиофайла в Wikimedia Commons (вернём список кандидатов)
   async function commonsFind(q) {
+    const out = [];
     try {
       const enc = encodeURIComponent(q + " filemime:audio/*");
       const r = await fetch(
         "https://commons.wikimedia.org/w/api.php?action=query&list=search&srsearch=" + enc +
-        "&srnamespace=6&srlimit=8&format=json&origin=*&utf8=1",
+        "&srnamespace=6&srlimit=10&format=json&origin=*&utf8=1",
         { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
       );
       const j = await r.json();
@@ -324,46 +341,60 @@ async function sendAudioByName(chatKey, name) {
       for (const h of hits) {
         const ext = (h.title.match(/\.([a-zA-Z0-9]+)$/) || [])[1];
         if (ext && ["mp3", "ogg", "oga", "opus", "wav", "flac", "m4a"].indexOf(ext.toLowerCase()) !== -1) {
-          return { url: "https://commons.wikimedia.org/wiki/Special:FilePath/" + encodeURIComponent(h.title), title: h.title, source: "Wikimedia Commons" };
+          out.push({ url: "https://commons.wikimedia.org/wiki/Special:FilePath/" + encodeURIComponent(h.title), title: h.title, source: "Wikimedia Commons" });
+          if (out.length >= 4) break;
         }
       }
-      return null;
-    } catch (e) { return null; }
+    } catch (e) {}
+    return out;
   }
 
-  // Поиск аудио в Internet Archive (advancedsearch + метаданные)
+  // Поиск аудио в Internet Archive (advancedsearch + метаданные; фильтр по размеру)
   async function archiveFind(q) {
+    const out = [];
     try {
-      // Ищем записи, у которых есть аудиофайлы
       const r = await fetch(
         "https://archive.org/advancedsearch.php?q=" + encodeURIComponent(q) +
-        "+AND+mediatype%3Aaudio&fl%5B%5D=identifier&fl%5B%5D=title&rows=6&output=json",
+        "+AND+mediatype%3Aaudio&fl%5B%5D=identifier&fl%5B%5D=title&rows=10&output=json",
         { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
       );
       const j = await r.json();
       const docs = j && j.response && j.response.docs ? j.response.docs : [];
+      const MAX = 25 * 1024 * 1024;
       for (const d of docs) {
         if (!d.identifier) continue;
-        // metadata API: узнаём список файлов и берём первый аудио
-        const meta = await fetch("https://archive.org/metadata/" + encodeURIComponent(d.identifier), {
-          headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" }
-        });
-        const mj = await meta.json();
-        const files = mj && mj.files ? mj.files : [];
+        let meta = null;
+        try {
+          const metaResp = await fetch("https://archive.org/metadata/" + encodeURIComponent(d.identifier), {
+            headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" }
+          });
+          meta = await metaResp.json();
+        } catch (e) { continue; }
+        const files = meta && meta.files ? meta.files : [];
         for (const f of files) {
-          if (!f.name) continue;
+          if (!f || !f.name) continue;
+          const low = f.name.toLowerCase();
+          // Пропускаем служебные файлы
+          if (low.indexOf("_meta.xml") !== -1 || low.indexOf("_files.xml") !== -1 || low.indexOf("_reviews.xml") !== -1 ||
+              low.indexOf("_djvu.xml") !== -1 || low.indexOf("_text.pdf") !== -1 || low.indexOf("_orig") !== -1 ||
+              low.indexOf(".jpg") !== -1 || low.indexOf(".png") !== -1 || low.indexOf(".gif") !== -1 ||
+              low.indexOf(".torrent") !== -1 || low.indexOf(".sqlite") !== -1) continue;
           const ext = (f.name.match(/\.([a-zA-Z0-9]+)$/) || [])[1];
           if (ext && ["mp3", "ogg", "oga", "opus", "wav", "flac", "m4a"].indexOf(ext.toLowerCase()) !== -1) {
-            return {
+            const size = Number(f.size || 0);
+            if (size && size > 0 && size > MAX) continue; // слишком большой — пропускаем
+            const title = (d.title ? String(d.title) : d.identifier).slice(0, 100);
+            out.push({
               url: "https://archive.org/download/" + encodeURIComponent(d.identifier) + "/" + encodeURIComponent(f.name),
-              title: d.title ? String(d.title).slice(0, 100) : d.identifier,
+              title: title,
               source: "Internet Archive"
-            };
+            });
+            if (out.length >= 5) return out;
           }
         }
       }
-      return null;
-    } catch (e) { return null; }
+    } catch (e) {}
+    return out;
   }
 
   // ---------- Маршрутизация ----------
