@@ -116,11 +116,8 @@ export default async function handler(req, res) {
       return { ok: true };
     }
 
-    // 1) «Ищу...»
-    const searching = await tgSend({ text: "Ищу: " + query });
-
     try {
-      // 2) Поиск по Википедии
+      // Поиск по Википедии
       const enc = encodeURIComponent(query);
       const searchRes = await fetch(
         "https://ru.wikipedia.org/w/api.php?action=query&list=search&srsearch=" + enc +
@@ -145,17 +142,17 @@ export default async function handler(req, res) {
       let extract = "";
       for (const k in pages) { if (pages[k] && pages[k].extract) { extract = pages[k].extract; break; } }
 
-      // 3) Собираем ответ
+      // Короткий ответ
       const wikiLink = "https://ru.wikipedia.org/wiki/" + encodeURIComponent(topTitle.replace(/ /g, "_"));
-      let answer = "<b>" + escapeHtml(topTitle) + "</b>\n\n";
+      let answer = "<b>" + escapeHtml(topTitle) + "</b>\n";
       if (extract) {
-        answer += escapeHtml(extract.trim()).slice(0, 1200);
-        if (extract.trim().length > 1200) answer += "…";
+        const short = extract.trim().replace(/\s+/g, " ");
+        answer += escapeHtml(short).slice(0, 300);
+        if (short.length > 300) answer += "…";
       } else {
-        answer += "Короткого описания нет, но вот страница: " + wikiLink;
+        answer += escapeHtml(wikiLink);
       }
 
-      // 4) Отправляем вторым отдельным сообщением
       await tgSend({ text: answer });
       return { ok: true };
     } catch (e) {
