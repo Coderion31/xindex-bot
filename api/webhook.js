@@ -187,11 +187,102 @@ export default async function handler(req, res) {
       .replace(/"/g, "&quot;");
   }
 
+  // ---------- /NovaAI Music : поиск аудио в Wikimedia Commons ----------
+  async function handleMusic(message) {
+    const chatKey = String(message.chat && message.chat.id || "");
+    const msgText = message.text || "";
+    const m = msgText.match(/^\/novaai\s+music(?:\s+([\s\S]+))?$/i);
+    if (!m) return null;
+    const asked = m[1] ? m[1].trim() : "";
+    if (!asked) {
+      await tgSend({ text: "Напиши так: /NovaAI Music название трека\nНапример: /NovaAI Music Моцарт" });
+      return { ok: true };
+    }
+    await sendAudioByName(chatKey, asked);
+    return { ok: true };
+  }
+
+  async function sendAudioByName(chatKey, name) {
+    const q = name.trim();
+    if (!q) {
+      await tgSend({ text: "Название трека?" });
+      return;
+    }
+    await tgSend({ text: "Ищу: " + q }).catch(function () { return null; });
+    try {
+      // Ищем файлы с аудио-расширениями в Wikimedia Commons
+      const enc = encodeURIComponent(q + " filemime:audio/*");
+      const r = await fetch(
+        "https://commons.wikimedia.org/w/api.php?action=query&list=search&srsearch=" + enc +
+        "&srnamespace=6&srlimit=8&format=json&origin=*&utf8=1",
+        { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
+      );
+      const j = await r.json();
+      const hits = j && j.query && j.query.search ? j.query.search : [];
+      let chosen = null;
+      for (const h of hits) {
+        const ext = (h.title.match(/\.([a-zA-Z0-9]+)$/) || [])[1];
+        if (ext && ["mp3", "ogg", "oga", "opus", "wav", "flac", "m4a"].indexOf(ext.toLowerCase()) !== -1) {
+          chosen = h.title;
+          break;
+        }
+      }
+      if (!chosen) {
+        await tgSend({ text: "Не нашёл аудио по запросу: " + q + ".\nПопробуй другое название." });
+        return;
+      }
+      const fileEnc = encodeURIComponent(chosen);
+      const url = "https://commons.wikimedia.org/wiki/Special:FilePath/" + fileEnc;
+      // Узнаём реальное расширение/тип по imageinfo
+      let mime = "audio/mpeg";
+      const info = await fetch(
+        "https://commons.wikimedia.org/w/api.php?action=query&titles=" + fileEnc +
+        "&prop=imageinfo&iiprop=url|mime|size&format=json&origin=*&utf8=1",
+        { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
+      );
+      const ij = await info.json();
+      const pages = ij && ij.query && ij.query.pages ? ij.query.pages : {};
+      for (const k in pages) {
+        if (pages[k] && pages[k].imageinfo && pages[k].imageinfo[0]) {
+          const ii = pages[k].imageinfo[0];
+          if (ii.mime) mime = ii.mime;
+          break;
+        }
+      }
+      // Ограничение Telegram: аудио до 50 МБ, отправляем по URL
+      const sendR = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendAudio", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: String(chatKey),
+          audio: url,
+          title: q,
+          performer: "Wikimedia Commons"
+        })
+      }).catch(function () { return null; });
+      if (sendR && sendR.ok === false) {
+        // Файл может быть >50 МБ или недоступен — кидаем ссылку
+        const ej = await sendR.json();
+        const detail = ej && ej.description ? ej.description : "";
+        await tgSend({ text: "Не смог отправить аудио (" + detail + "). Но вот оно: " + url });
+      }
+    } catch (e) {
+      await tgSend({ text: "Ошибка при поиске: " + String(e && e.message || e) }).catch(function () { return null; });
+    }
+  }
+
   // ---------- Маршрутизация ----------
   let text = "";
   if (update.message && update.message.text) {
     const nova = await handleNova(update.message.text);
     if (nova) {
+      res.status(200).json({ ok: true });
+      return;
+    }
+
+    // Режим музыки
+    const music = await handleMusic(update.message);
+    if (music) {
       res.status(200).json({ ok: true });
       return;
     }
