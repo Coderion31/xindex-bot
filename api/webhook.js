@@ -188,6 +188,19 @@ export default async function handler(req, res) {
   }
 
   // ---------- Состояние через GitHub Contents API ----------
+  function b64enc(s) {
+    const bytes = new TextEncoder().encode(s);
+    let bin = "";
+    bytes.forEach(function (b) { bin += String.fromCharCode(b); });
+    return btoa(bin);
+  }
+  function b64dec(s) {
+    const bin = atob(s);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
+
   async function stateRead() {
     try {
       const repo = process.env.STATE_REPO || "Coderion31/xindex-bot-state";
@@ -197,7 +210,7 @@ export default async function handler(req, res) {
       });
       if (!r.ok) return {};
       const j = await r.json();
-      return JSON.parse(Buffer.from(j.content, "base64").toString("utf8"));
+      return JSON.parse(b64dec(j.content));
     } catch (e) { return {}; }
   }
 
@@ -211,7 +224,7 @@ export default async function handler(req, res) {
       const cur = read.ok ? await read.json() : { sha: null };
       const body = {
         message: "state " + Date.now(),
-        content: Buffer.from(JSON.stringify(obj)).toString("base64"),
+        content: b64enc(JSON.stringify(obj)),
         sha: cur.sha || undefined
       };
       const w = await fetch("https://api.github.com/repos/" + repo + "/contents/state.json", {
@@ -258,7 +271,7 @@ export default async function handler(req, res) {
     return null;
   }
 
-  async function sendAudioByName(chatKey, name) {
+async function sendAudioByName(chatKey, name) {
     const q = name.trim();
     if (!q) {
       await tgSend({ text: "Название трека?" });
@@ -266,7 +279,40 @@ export default async function handler(req, res) {
     }
     await tgSend({ text: "Ищу: " + q }).catch(function () { return null; });
     try {
-      // Ищем файлы с аудио-расширениями в Wikimedia Commons
+      // 1) Ищем в Wikimedia Commons (свободные аудиофайлы)
+      let found = await commonsFind(q);
+      if (!found) {
+        // 2) Фолбэк: Internet Archive (миллионы аудио, включая релакс)
+        found = await archiveFind(q);
+      }
+      if (!found) {
+        await tgSend({ text: "Не нашёл аудио по запросу: " + q + ".\nПопробуй другое название или английское: например /NovaAI Music relaxing music" });
+        return;
+      }
+      // 3) Отправляем по URL. Если >50 МБ или недоступно — кидаем ссылку
+      const sendR = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendAudio", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: String(chatKey),
+          audio: found.url,
+          title: found.title || q,
+          performer: found.source || "Internet Archive"
+        })
+      }).catch(function () { return null; });
+      if (sendR && sendR.ok === false) {
+        const ej = await sendR.json();
+        const detail = ej && ej.description ? ej.description : "";
+        await tgSend({ text: "Не смог отправить аудио (" + detail + "). Но вот оно: " + found.url });
+      }
+    } catch (e) {
+      await tgSend({ text: "Ошибка при поиске: " + String(e && e.message || e) }).catch(function () { return null; });
+    }
+  }
+
+  // Поиск аудиофайла в Wikimedia Commons
+  async function commonsFind(q) {
+    try {
       const enc = encodeURIComponent(q + " filemime:audio/*");
       const r = await fetch(
         "https://commons.wikimedia.org/w/api.php?action=query&list=search&srsearch=" + enc +
@@ -275,56 +321,49 @@ export default async function handler(req, res) {
       );
       const j = await r.json();
       const hits = j && j.query && j.query.search ? j.query.search : [];
-      let chosen = null;
       for (const h of hits) {
         const ext = (h.title.match(/\.([a-zA-Z0-9]+)$/) || [])[1];
         if (ext && ["mp3", "ogg", "oga", "opus", "wav", "flac", "m4a"].indexOf(ext.toLowerCase()) !== -1) {
-          chosen = h.title;
-          break;
+          return { url: "https://commons.wikimedia.org/wiki/Special:FilePath/" + encodeURIComponent(h.title), title: h.title, source: "Wikimedia Commons" };
         }
       }
-      if (!chosen) {
-        await tgSend({ text: "Не нашёл аудио по запросу: " + q + ".\nПопробуй другое название." });
-        return;
-      }
-      const fileEnc = encodeURIComponent(chosen);
-      const url = "https://commons.wikimedia.org/wiki/Special:FilePath/" + fileEnc;
-      // Узнаём реальное расширение/тип по imageinfo
-      let mime = "audio/mpeg";
-      const info = await fetch(
-        "https://commons.wikimedia.org/w/api.php?action=query&titles=" + fileEnc +
-        "&prop=imageinfo&iiprop=url|mime|size&format=json&origin=*&utf8=1",
+      return null;
+    } catch (e) { return null; }
+  }
+
+  // Поиск аудио в Internet Archive (advancedsearch + метаданные)
+  async function archiveFind(q) {
+    try {
+      // Ищем записи, у которых есть аудиофайлы
+      const r = await fetch(
+        "https://archive.org/advancedsearch.php?q=" + encodeURIComponent(q) +
+        "+AND+mediatype%3Aaudio&fl%5B%5D=identifier&fl%5B%5D=title&rows=6&output=json",
         { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
       );
-      const ij = await info.json();
-      const pages = ij && ij.query && ij.query.pages ? ij.query.pages : {};
-      for (const k in pages) {
-        if (pages[k] && pages[k].imageinfo && pages[k].imageinfo[0]) {
-          const ii = pages[k].imageinfo[0];
-          if (ii.mime) mime = ii.mime;
-          break;
+      const j = await r.json();
+      const docs = j && j.response && j.response.docs ? j.response.docs : [];
+      for (const d of docs) {
+        if (!d.identifier) continue;
+        // metadata API: узнаём список файлов и берём первый аудио
+        const meta = await fetch("https://archive.org/metadata/" + encodeURIComponent(d.identifier), {
+          headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" }
+        });
+        const mj = await meta.json();
+        const files = mj && mj.files ? mj.files : [];
+        for (const f of files) {
+          if (!f.name) continue;
+          const ext = (f.name.match(/\.([a-zA-Z0-9]+)$/) || [])[1];
+          if (ext && ["mp3", "ogg", "oga", "opus", "wav", "flac", "m4a"].indexOf(ext.toLowerCase()) !== -1) {
+            return {
+              url: "https://archive.org/download/" + encodeURIComponent(d.identifier) + "/" + encodeURIComponent(f.name),
+              title: d.title ? String(d.title).slice(0, 100) : d.identifier,
+              source: "Internet Archive"
+            };
+          }
         }
       }
-      // Ограничение Telegram: аудио до 50 МБ, отправляем по URL
-      const sendR = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendAudio", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: String(chatKey),
-          audio: url,
-          title: q,
-          performer: "Wikimedia Commons"
-        })
-      }).catch(function () { return null; });
-      if (sendR && sendR.ok === false) {
-        // Файл может быть >50 МБ или недоступен — кидаем ссылку
-        const ej = await sendR.json();
-        const detail = ej && ej.description ? ej.description : "";
-        await tgSend({ text: "Не смог отправить аудио (" + detail + "). Но вот оно: " + url });
-      }
-    } catch (e) {
-      await tgSend({ text: "Ошибка при поиске: " + String(e && e.message || e) }).catch(function () { return null; });
-    }
+      return null;
+    } catch (e) { return null; }
   }
 
   // ---------- Маршрутизация ----------
