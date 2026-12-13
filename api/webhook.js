@@ -181,6 +181,60 @@ export default async function handler(req, res) {
       res.status(200).json({ ok: true });
       return;
     }
+    // КОМАНДЫ (кроме /NovaAI) обрабатываются ниже как обычно
+  }
+
+  // --- Пересылка личных сообщений в группу/канал ---
+  if (
+    update.message &&
+    update.message.text &&
+    update.message.chat &&
+    update.message.chat.type === "private"
+  ) {
+    const msgText = update.message.text;
+    const isCommand = msgText.indexOf("/") === 0;
+    if (!isCommand) {
+      const FORWARD_TO = (process.env.FORWARD_TO_CHAT_ID || "").trim();
+      if (!FORWARD_TO) {
+        // Цель не задана — подсказываем, как её узнать и поставить
+        await tgSend({
+          text: "Чтобы я пересылал твои сообщения в группу/канал, задай ID чата.\n\n" +
+            "1. Добавь меня администратором в группу/канал.\n" +
+            "2. Напиши мне: /forward_info — я покажу ID последнего чата, где меня добавили.\n" +
+            "3. Скажи мне этот ID — я пропишу его в настройках."
+        }).catch(function () { return null; });
+        res.status(200).json({ ok: true });
+        return;
+      }
+      // Шлём обычным сообщением в цель
+      const r = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendMessage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chat_id: FORWARD_TO,
+          text: msgText,
+          parse_mode: "HTML"
+        })
+      }).catch(function () { return null; });
+      res.status(200).json({ ok: true, forwarded: true });
+      return;
+    }
+  }
+
+  // --- /forward_info: показать ID чата, откуда последний апдейт (кроме лички) ---
+  if (update.message && update.message.text && update.message.text === "/forward_info") {
+    // id исходящего чата отправителя (группа/канал), если это не личка
+    const srcChat = update.message.chat;
+    let infoText = "Отправь эту команду из группы/канала, куда должна идти пересылка.\n\n";
+    if (srcChat && srcChat.type !== "private") {
+      infoText = "ID этого чата: <code>" + srcChat.id + "</code>\n\n" +
+        "Пропиши его в env FORWARD_TO_CHAT_ID (для канала — с минусом, например <code>-1001234567890</code>).";
+    } else {
+      infoText += "Пока вижу только личку — команду нужно писать прямо в группе/канале.";
+    }
+    await tgSend({ text: infoText }).catch(function () { return null; });
+    res.status(200).json({ ok: true });
+    return;
   }
 
   if (update.message && update.message.text === "/start") {
@@ -189,7 +243,8 @@ export default async function handler(req, res) {
       "Я собрал для тебя наши проекты в одном месте:\n\n" +
       "🎮 <b>Сервис игр</b> — качай и играй без границ.\n" +
       "🎵 <b>Сервис музыки</b> — XINDEX MUSIC: волна, подборки и твой саундтрек.\n\n" +
-      "👇 Жми на кнопки ниже и погнали!";
+      "👇 Жми на кнопки ниже и погнали!\n\n" +
+      "📨 <b>Ещё я пересылаю личные сообщения в твою группу/канал.</b>";
   } else if (update.callback_query && update.callback_query.data === "about") {
     text =
       "ℹ️ <b>О сервисах</b>\n\n" +
@@ -201,7 +256,9 @@ export default async function handler(req, res) {
       "Привет! Я бот XINDEX.\n\n" +
       "Команды:\n" +
       "/start — приветствие и наши сервисы\n" +
-      "/NovaAI <вопрос> — я найду ответ (например: /NovaAI холодная война)";
+      "/NovaAI <вопрос> — я найду ответ\n" +
+      "/forward_info — узнать ID группы/канала для пересылки\n\n" +
+      "Напиши что-нибудь в личку — перешлю твоё сообщение в группу/канал.";
   } else {
     res.status(200).json({ ok: true });
     return;
