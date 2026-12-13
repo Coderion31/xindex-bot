@@ -187,19 +187,75 @@ export default async function handler(req, res) {
       .replace(/"/g, "&quot;");
   }
 
+  // ---------- Состояние через GitHub Contents API ----------
+  async function stateRead() {
+    try {
+      const repo = process.env.STATE_REPO || "Coderion31/xindex-bot-state";
+      const tok = process.env.GITHUB_STATE_TOKEN || "";
+      const r = await fetch("https://api.github.com/repos/" + repo + "/contents/state.json", {
+        headers: { Authorization: "Bearer " + tok, "User-Agent": "XINDEXBot/1.0", Accept: "application/vnd.github+json" }
+      });
+      if (!r.ok) return {};
+      const j = await r.json();
+      return JSON.parse(Buffer.from(j.content, "base64").toString("utf8"));
+    } catch (e) { return {}; }
+  }
+
+  async function stateWrite(obj) {
+    try {
+      const repo = process.env.STATE_REPO || "Coderion31/xindex-bot-state";
+      const tok = process.env.GITHUB_STATE_TOKEN || "";
+      const read = await fetch("https://api.github.com/repos/" + repo + "/contents/state.json", {
+        headers: { Authorization: "Bearer " + tok, "User-Agent": "XINDEXBot/1.0", Accept: "application/vnd.github+json" }
+      });
+      const cur = read.ok ? await read.json() : { sha: null };
+      const body = {
+        message: "state " + Date.now(),
+        content: Buffer.from(JSON.stringify(obj)).toString("base64"),
+        sha: cur.sha || undefined
+      };
+      const w = await fetch("https://api.github.com/repos/" + repo + "/contents/state.json", {
+        method: "PUT",
+        headers: { Authorization: "Bearer " + tok, "User-Agent": "XINDEXBot/1.0", "Content-Type": "application/json", Accept: "application/vnd.github+json" },
+        body: JSON.stringify(body)
+      });
+      return w.ok;
+    } catch (e) { return false; }
+  }
+
   // ---------- /NovaAI Music : поиск аудио в Wikimedia Commons ----------
   async function handleMusic(message) {
     const chatKey = String(message.chat && message.chat.id || "");
     const msgText = message.text || "";
     const m = msgText.match(/^\/novaai\s+music(?:\s+([\s\S]+))?$/i);
-    if (!m) return null;
-    const asked = m[1] ? m[1].trim() : "";
-    if (!asked) {
-      await tgSend({ text: "Напиши так: /NovaAI Music название трека\nНапример: /NovaAI Music Моцарт" });
+
+    if (m) {
+      const asked = m[1] ? m[1].trim() : "";
+      if (asked) {
+        // /NovaAI Music название — сразу ищем
+        await sendAudioByName(chatKey, asked);
+      } else {
+        // /NovaAI Music — ставим ожидание названия в state
+        const st = await stateRead();
+        st.music_pending = st.music_pending || {};
+        st.music_pending[chatKey] = Date.now();
+        await stateWrite(st);
+        await tgSend({ text: "Название музыки?" });
+      }
       return { ok: true };
     }
-    await sendAudioByName(chatKey, asked);
-    return { ok: true };
+
+    // Если ждём название и пришло обычное сообщение — ищем
+    const st = await stateRead();
+    const pend = st.music_pending && st.music_pending[chatKey];
+    if (pend && msgText.indexOf("/") !== 0) {
+      delete st.music_pending[chatKey];
+      await stateWrite(st);
+      await sendAudioByName(chatKey, msgText);
+      return { ok: true };
+    }
+
+    return null;
   }
 
   async function sendAudioByName(chatKey, name) {
@@ -274,15 +330,15 @@ export default async function handler(req, res) {
   // ---------- Маршрутизация ----------
   let text = "";
   if (update.message && update.message.text) {
-    const nova = await handleNova(update.message.text);
-    if (nova) {
+    // Режим музыки — проверяем раньше, чтобы /NovaAI Music не ушёл в Wikipedia
+    const music = await handleMusic(update.message);
+    if (music) {
       res.status(200).json({ ok: true });
       return;
     }
 
-    // Режим музыки
-    const music = await handleMusic(update.message);
-    if (music) {
+    const nova = await handleNova(update.message.text);
+    if (nova) {
       res.status(200).json({ ok: true });
       return;
     }
