@@ -163,7 +163,6 @@ export default async function handler(req, res) {
           picked = clean.slice(0, 300).replace(/\s+\S*$/, "");
         }
         answer += escapeHtml(picked);
-        if (clean.length > picked.length) answer += "…";
       } else {
         answer += escapeHtml(wikiLink);
       }
