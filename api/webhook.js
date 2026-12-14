@@ -87,16 +87,6 @@ export default async function handler(req, res) {
     return;
   }
 
-  const inlineKeyboard = {
-    inline_keyboard: [
-      [
-        { text: "\uD83C\uDFAE Наш сервис игр", url: GAMES_URL },
-        { text: "\uD83C\uDFB5 Наш сервис музыки", url: MUSIC_URL }
-      ],
-      [{ text: "ℹ️ О сервисах", callback_data: "about" }]
-    ]
-  };
-
   async function tgSend(extra) {
     const r = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendMessage", {
       method: "POST",
@@ -471,11 +461,11 @@ async function sendAudioByName(chatKey, name) {
   if (update.message && update.message.text === "/start") {
     text =
       "👋 <b>Добро пожаловать в XINDEX Bot!</b>\n\n" +
-      "Я собрал для тебя наши проекты в одном месте:\n\n" +
-      "🎮 <b>Сервис игр</b> — качай и играй без границ.\n" +
-      "🎵 <b>Сервис музыки</b> — XINDEX MUSIC: волна, подборки и твой саундтрек.\n\n" +
-      "👇 Жми на кнопки ниже и погнали!\n\n" +
-      "📨 <b>Ещё я пересылаю личные сообщения в твою группу/канал.</b>";
+      "Что я умею:\n" +
+      "🎵 /NovaAI Music — пришлю музыку файлом (напиши название после команды или отдельным сообщением)\n" +
+      "📚 /NovaAI <вопрос> — найду ответ (например: /NovaAI холодная война)\n" +
+      "📨 Любое сообщение в личку перешлю в твою группу/канал";
+
   } else if (update.callback_query && update.callback_query.data === "about") {
     text =
       "ℹ️ <b>О сервисах</b>\n\n" +
@@ -502,8 +492,7 @@ async function sendAudioByName(chatKey, name) {
       body: JSON.stringify({
         chat_id: chatId,
         text,
-        parse_mode: "HTML",
-        reply_markup: inlineKeyboard
+        parse_mode: "HTML"
       })
     });
     const j = await r.json();
