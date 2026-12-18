@@ -975,6 +975,28 @@ export default async function handler(req, res) {
     }).catch(function () { return null; });
   }
 
+  // Снять мут: вернуть пользователю все права
+  async function tgUnmute(chatId, userId) {
+    return fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/restrictChatMember", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        user_id: userId,
+        permissions: { can_send_messages: true, can_send_media_messages: true, can_send_other_messages: true, can_add_web_page_previews: true }
+      })
+    }).catch(function () { return null; });
+  }
+
+  // Разбанить: снять бан (Telegram требует вызов unban даже после временного бана)
+  async function tgUnban(chatId, userId) {
+    return fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/unbanChatMember", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, user_id: userId, only_if_banned: true })
+    }).catch(function () { return null; });
+  }
+
   // Проверка, есть ли в тексте мат/запрещённое слово.
   // Сначала встроенный словарь (нормализованный), затем пользовательские слова админа.
   // Возвращает само слово из исходного текста (чтобы в предупреждении был виден реальный мат).
@@ -1106,6 +1128,66 @@ export default async function handler(req, res) {
         return { ok: true };
       }
     }
+    if (sub === "unmute") {
+      const userId = (parts[1] || "").replace(/[^0-9-]/g, "");
+      if (!userId) {
+        await tgSend({ text: "Укажи ID: <code>/NovaAI admin unmute ID</code>" }).catch(function () { return null; });
+        return { ok: true };
+      }
+      const r = await tgUnmute(chatId, userId);
+      const ok = r && r.ok ? await r.json().catch(function () { return null; }) : null;
+      if (ok && ok.ok) {
+        await tgSend({ text: "🔊 Снял мут с пользователя " + userId + "." }).catch(function () { return null; });
+      } else {
+        await tgSend({ text: "⚠️ Не удалось снять мут (" + ((ok && ok.description) || "ошибка") + ").\nПроверь, что я админ группы." }).catch(function () { return null; });
+      }
+      return { ok: true };
+    }
+    if (sub === "unban") {
+      const userId = (parts[1] || "").replace(/[^0-9-]/g, "");
+      if (!userId) {
+        await tgSend({ text: "Укажи ID: <code>/NovaAI admin unban ID</code>" }).catch(function () { return null; });
+        return { ok: true };
+      }
+      const r = await tgUnban(chatId, userId);
+      const ok = r && r.ok ? await r.json().catch(function () { return null; }) : null;
+      if (ok && ok.ok) {
+        const us = modUserState(cs, userId);
+        us.warn = 0;
+        await stateWrite(st);
+        await tgSend({ text: "🔓 Разбанил пользователя " + userId + " и обнулил его предупреждения." }).catch(function () { return null; });
+      } else {
+        await tgSend({ text: "⚠️ Не удалось разбанить (" + ((ok && ok.description) || "ошибка") + ").\nВозможно, пользователь не забанен или я не админ." }).catch(function () { return null; });
+      }
+      return { ok: true };
+    }
+    if (sub === "pardon") {
+      const userId = (parts[1] || "").replace(/[^0-9-]/g, "");
+      if (!userId) {
+        await tgSend({ text: "Укажи ID: <code>/NovaAI admin pardon ID</code>" }).catch(function () { return null; });
+        return { ok: true };
+      }
+      // Снимаем и мут, и бан (оба вызова безопасны — несуществующие игнорируются), плюс обнуляем счётчик
+      await tgUnmute(chatId, userId);
+      await tgUnban(chatId, userId);
+      const us = modUserState(cs, userId);
+      us.warn = 0;
+      await stateWrite(st);
+      await tgSend({ text: "🕊️ Помиловал " + userId + ": снял мут/бан и обнулил предупреждения." }).catch(function () { return null; });
+      return { ok: true };
+    }
+    if (sub === "punishments" || sub === "punish") {
+      const list = [];
+      for (const uid in (cs.users || {})) {
+        const u = cs.users[uid];
+        if (u && u.warn) list.push("• <code>" + escapeHtml(uid) + "</code> — нарушений: " + u.warn);
+      }
+      await tgSend({
+        text: "🛡️ <b>Наказания в этом чате</b>\n\n" +
+          (list.length ? list.join("\n") : "Пока никого не наказывали.")
+      }).catch(function () { return null; });
+      return { ok: true };
+    }
 
     // Подсказка
     await tgSend({
@@ -1116,8 +1198,13 @@ export default async function handler(req, res) {
         "• <code>/NovaAI admin add слово</code> — добавить своё слово\n" +
         "• <code>/NovaAI admin remove слово</code> — убрать слово\n" +
         "• <code>/NovaAI admin list</code> — статус и список\n" +
-        "• <code>/NovaAI admin reset</code> — сбросить свои слова и счётчики\n" +
-        "• <code>/NovaAI admin warn ID</code> — обнулить предупреждения\n\n" +
+        "• <code>/NovaAI admin punishments</code> — кто и сколько нарушал\n\n" +
+        "Работа с наказаниями (по ID пользователя):\n" +
+        "• <code>/NovaAI admin unmute ID</code> — снять мут\n" +
+        "• <code>/NovaAI admin unban ID</code> — разбанить\n" +
+        "• <code>/NovaAI admin pardon ID</code> — полное помилование (мут+бан+предупреждения)\n" +
+        "• <code>/NovaAI admin warn ID</code> — обнулить предупреждения\n" +
+        "• <code>/NovaAI admin reset</code> — сбросить свои слова и счётчики\n\n" +
         "Эскалация: 1–2 раза предупреждение, 3-й — мут 3 часа, 4-й — бан 1 день, дальше 7/30 дней, потом вечный."
     }).catch(function () { return null; });
     return { ok: true };
