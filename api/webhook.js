@@ -1,3 +1,219 @@
+// ============================================================
+// /NovaAI Calculator: безопасный калькулятор с пошаговым решением
+// Собственный парсер без eval — ничего не выполняется кроме арифметики.
+// ============================================================
+function calcTokenize(src) {
+  const tokens = [];
+  const s = String(src);
+  let i = 0;
+  while (i < s.length) {
+    const c = s[i];
+    if (/\s/.test(c)) { i++; continue; }
+    if (/[0-9.]/.test(c)) {
+      if (c === "." && !/[0-9]/.test(s[i + 1] || "")) throw new Error("Точка должна быть частью числа");
+      let raw = "";
+      let hasDot = false;
+      while (i < s.length) {
+        const ch = s[i];
+        if (/[0-9]/.test(ch)) { raw += ch; i++; }
+        else if ((ch === "." || ch === ",") && !hasDot && /[0-9]/.test(s[i + 1] || "")) { raw += "."; hasDot = true; i++; }
+        else break;
+      }
+      tokens.push({ type: "num", value: parseFloat(raw), raw: raw });
+      continue;
+    }
+    if (c === "√") { tokens.push({ type: "id", value: "sqrt" }); i++; continue; }
+    if (c === "π" || c === "П") { tokens.push({ type: "id", value: "pi" }); i++; continue; }
+    if (/[a-zA-Zа-яА-Я_]/.test(c)) {
+      let j = i;
+      while (j < s.length && /[a-zA-Zа-яА-Я_0-9]/.test(s[j])) j++;
+      tokens.push({ type: "id", value: s.slice(i, j) });
+      i = j;
+      continue;
+    }
+    if ("+-*/^%!(),".indexOf(c) !== -1) {
+      if (c === "*" && s[i + 1] === "*") { tokens.push({ type: "op", value: "^" }); i += 2; continue; }
+      if (c === "+" || c === "-" || c === "*" || c === "/" || c === "^" || c === "%" || c === "!") tokens.push({ type: "op", value: c });
+      else if (c === "(") tokens.push({ type: "lparen", value: c });
+      else if (c === ")") tokens.push({ type: "rparen", value: c });
+      else throw new Error("Запятая допустима только внутри числа (например 2,5)");
+      i++;
+      continue;
+    }
+    throw new Error("Непонятный символ: «" + c + "»");
+  }
+  tokens.push({ type: "eof", value: "" });
+  return tokens;
+}
+
+function calcParse(src) {
+  const tokens = calcTokenize(src);
+  let pos = 0;
+  function peek() { return tokens[pos]; }
+  function next() { return tokens[pos++]; }
+  function eat(t) {
+    const tok = next();
+    if (tok.type !== t) throw new Error("Ожидалось «" + (t === "rparen" ? ")" : t === "lparen" ? "(" : t) + "»");
+    return tok;
+  }
+
+  function parseExpr() {
+    let left = parseTerm();
+    while (peek().type === "op" && (peek().value === "+" || peek().value === "-")) {
+      const op = next().value;
+      const right = parseTerm();
+      left = { type: "binary", op: op, left: left, right: right };
+    }
+    return left;
+  }
+  function parseTerm() {
+    let left = parsePower();
+    while (peek().type === "op" && (peek().value === "*" || peek().value === "/" || peek().value === "%")) {
+      const op = next().value;
+      const right = parsePower();
+      left = { type: "binary", op: op, left: left, right: right };
+    }
+    return left;
+  }
+  function parsePower() {
+    const left = parseUnary();
+    if (peek().type === "op" && peek().value === "^") {
+      next();
+      const right = parsePower();
+      return { type: "binary", op: "^", left: left, right: right };
+    }
+    return left;
+  }
+  function parseUnary() {
+    if (peek().type === "op" && peek().value === "-") {
+      next();
+      return { type: "neg", operand: parseUnary() };
+    }
+    if (peek().type === "op" && peek().value === "+") {
+      next();
+      return parseUnary();
+    }
+    return parsePostfix();
+  }
+  function parsePostfix() {
+    let node = parseAtom();
+    while (peek().type === "op" && peek().value === "!") {
+      next();
+      node = { type: "fact", operand: node };
+    }
+    return node;
+  }
+  function parseAtom() {
+    const t = next();
+    if (t.type === "num") return { type: "num", value: t.value, raw: t.raw };
+    if (t.type === "id") {
+      const name = t.value.toLowerCase();
+      if (name === "pi") return { type: "num", value: Math.PI, raw: "π" };
+      if (name === "e") return { type: "num", value: Math.E, raw: "e" };
+      const fns = { sqrt: "sqrt", sin: "sin", cos: "cos", tan: "tan", tg: "tan", ln: "ln", log: "log", lg: "log", abs: "abs", round: "round", floor: "floor", ceil: "ceil" };
+      if (fns[name]) {
+        eat("lparen");
+        const arg = parseExpr();
+        eat("rparen");
+        return { type: "fn", name: fns[name], arg: arg };
+      }
+      throw new Error("Неизвестное имя: «" + t.value + "» (доступны: pi, e, sqrt, sin, cos, tan, ln, log, abs, round, floor, ceil)");
+    }
+    if (t.type === "lparen") {
+      const inner = parseExpr();
+      eat("rparen");
+      return { type: "group", inner: inner };
+    }
+    if (t.type === "eof") throw new Error("Выражение не закончено (ожидалось число или скобка)");
+    throw new Error("Ожидалось число или скобка");
+  }
+
+  const root = parseExpr();
+  if (peek().type !== "eof") throw new Error("Лишний символ: «" + peek().value + "»");
+  return root;
+}
+
+function calcFmtNum(x) {
+  if (!isFinite(x)) throw new Error("Результат не является конечным числом");
+  if (Object.is(x, -0)) x = 0;
+  return String(Number(x.toPrecision(12)));
+}
+
+function calcOperandStr(n) {
+  return n.steps && n.steps.length ? calcFmtNum(n.v) : n.expr;
+}
+
+function calcEval(node) {
+  if (node.type === "num") return { v: node.value, expr: calcFmtNum(node.value), steps: [] };
+  if (node.type === "group") return calcEval(node.inner);
+  if (node.type === "neg") {
+    const inner = calcEval(node.operand);
+    return { v: -inner.v, expr: "-" + (inner.steps.length ? "(" + inner.expr + ")" : inner.expr), steps: inner.steps };
+  }
+  if (node.type === "fact") {
+    const inner = calcEval(node.operand);
+    const n = inner.v;
+    if (!Number.isInteger(n) || n < 0) throw new Error("Факториал определён только для целых неотрицательных чисел");
+    if (n > 170) throw new Error("Слишком большое число для факториала");
+    let r = 1;
+    for (let k = 2; k <= n; k++) r *= k;
+    const sub = calcOperandStr(inner);
+    return { v: r, expr: sub + "!", steps: inner.steps.concat(sub + "! = " + calcFmtNum(r)) };
+  }
+  if (node.type === "fn") {
+    const arg = calcEval(node.arg);
+    const x = arg.v;
+    let v;
+    const name = node.name;
+    if (name === "sqrt") {
+      if (x < 0) throw new Error("Квадратный корень из отрицательного числа не существует");
+      v = Math.sqrt(x);
+    } else if (name === "sin") v = Math.sin(x * Math.PI / 180);
+    else if (name === "cos") v = Math.cos(x * Math.PI / 180);
+    else if (name === "tan") v = Math.tan(x * Math.PI / 180);
+    else if (name === "ln") { if (x <= 0) throw new Error("Логарифм определён только для положительных чисел"); v = Math.log(x); }
+    else if (name === "log") { if (x <= 0) throw new Error("Логарифм определён только для положительных чисел"); v = Math.log10(x); }
+    else if (name === "abs") v = Math.abs(x);
+    else if (name === "round") v = Math.round(x);
+    else if (name === "floor") v = Math.floor(x);
+    else if (name === "ceil") v = Math.ceil(x);
+    const sub = calcOperandStr(arg);
+    return { v: v, expr: name + "(" + sub + ")", steps: arg.steps.concat(name + "(" + sub + ") = " + calcFmtNum(v)) };
+  }
+  if (node.type === "binary") {
+    const l = calcEval(node.left);
+    const r = calcEval(node.right);
+    const steps = l.steps.concat(r.steps);
+    const opDisplay = { "+": " + ", "-": " - ", "*": " × ", "/": " ÷ ", "^": " ^ ", "%": " % " }[node.op] || " " + node.op + " ";
+    let v;
+    if (node.op === "+") v = l.v + r.v;
+    else if (node.op === "-") v = l.v - r.v;
+    else if (node.op === "*") v = l.v * r.v;
+    else if (node.op === "/") {
+      if (r.v === 0) throw new Error("Деление на ноль невозможно");
+      v = l.v / r.v;
+    } else if (node.op === "^") v = Math.pow(l.v, r.v);
+    else if (node.op === "%") {
+      if (r.v === 0) throw new Error("Деление на ноль невозможно (остаток)");
+      v = l.v % r.v;
+    }
+    const sub = calcOperandStr(l) + opDisplay + calcOperandStr(r);
+    steps.push(sub + " = " + calcFmtNum(v));
+    return { v: v, expr: sub, steps: steps };
+  }
+  throw new Error("Внутренняя ошибка калькулятора");
+}
+
+function calcSolve(input) {
+  try {
+    const root = calcParse(input);
+    const res = calcEval(root);
+    return { ok: true, steps: res.steps, answer: calcFmtNum(res.v) };
+  } catch (e) {
+    return { ok: false, error: String(e && e.message || e) };
+  }
+}
+
 export default async function handler(req, res) {
   const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN || "";
   const GAMES_URL = process.env.GAMES_URL || "https://coderion31.github.io/xindex-music/";
@@ -94,6 +310,51 @@ export default async function handler(req, res) {
       body: JSON.stringify(Object.assign({ chat_id: chatId, parse_mode: "HTML" }, extra))
     });
     return r.json();
+  }
+
+  // ---------- /NovaAI Calculator <пример> : калькулятор с пошаговым решением ----------
+  async function handleCalc(message) {
+    const text = message && message.text ? String(message.text) : "";
+    const m = text.match(/^\/novaai\s+calculator(?:\s+([\s\S]+))?$/i);
+    if (!m) return null;
+
+    const helpText =
+      "🧮 <b>NovaAI Calculator</b>\n\n" +
+      "Напиши пример после команды, например:\n" +
+      "• <code>/NovaAI Calculator 2+2*2</code>\n" +
+      "• <code>/NovaAI Calculator (8-3)*4^2</code>\n" +
+      "• <code>/NovaAI Calculator sqrt(144)+3!</code>\n\n" +
+      "Поддерживается: <code>+ - * / % ^ !</code>, скобки, запятые в числах (2,5), константы <code>pi</code> и <code>e</code>, функции <code>sqrt sin cos tan ln log abs round floor ceil</code>.\n" +
+      "Могу объяснить решение по шагам — просто напиши пример.";
+
+    const expr = m[1] ? m[1].trim().replace(/\s+/g, "") : "";
+    if (!expr) {
+      await tgSend({ text: helpText });
+      return { ok: true };
+    }
+
+    const result = calcSolve(expr);
+    if (!result.ok) {
+      await tgSend({
+        text: "⚠️ Не смог решить: <code>" + escapeHtml(expr) + "</code>\n\n" +
+          "<b>Причина:</b> " + escapeHtml(result.error) +
+          "\n\nПроверь пример или напиши /NovaAI Calculator — покажу, что я умею."
+      });
+      return { ok: true };
+    }
+
+    const lines = ["🧮 <b>Решение:</b> <code>" + escapeHtml(expr) + "</code>"];
+    if (result.steps && result.steps.length) {
+      lines.push("");
+      lines.push("📝 <b>По шагам:</b>");
+      result.steps.forEach(function (s, i) {
+        lines.push((i + 1) + ". <code>" + escapeHtml(s) + "</code>");
+      });
+    }
+    lines.push("");
+    lines.push("✅ <b>Ответ:</b> <code>" + escapeHtml(result.answer) + "</code>");
+    await tgSend({ text: lines.join("\n") });
+    return { ok: true };
   }
 
   // ---------- /NovaAI <запрос> : поиск по Википедии ----------
@@ -397,6 +658,12 @@ async function sendAudioByName(chatKey, name) {
       return;
     }
 
+    const calc = await handleCalc(update.message);
+    if (calc) {
+      res.status(200).json({ ok: true });
+      return;
+    }
+
     const nova = await handleNova(update.message.text);
     if (nova) {
       res.status(200).json({ ok: true });
@@ -463,6 +730,7 @@ async function sendAudioByName(chatKey, name) {
       "👋 <b>Добро пожаловать в XINDEX Bot!</b>\n\n" +
       "Что я умею:\n" +
       "🎵 /NovaAI Music — пришлю музыку файлом (напиши название после команды или отдельным сообщением)\n" +
+      "🧮 /NovaAI Calculator <пример> — решу пример и объясню решение по шагам (например: /NovaAI Calculator 2+2*2)\n" +
       "📚 /NovaAI <вопрос> — найду ответ (например: /NovaAI холодная война)\n" +
       "📨 Любое сообщение в личку перешлю в твою группу/канал";
 
@@ -477,6 +745,7 @@ async function sendAudioByName(chatKey, name) {
       "Привет! Я бот XINDEX.\n\n" +
       "Команды:\n" +
       "/start — приветствие и наши сервисы\n" +
+      "/NovaAI Calculator <пример> — решить пример с объяснением (например: /NovaAI Calculator (8-3)*4^2)\n" +
       "/NovaAI <вопрос> — я найду ответ\n" +
       "/forward_info — узнать ID группы/канала для пересылки\n\n" +
       "Напиши что-нибудь в личку — перешлю твоё сообщение в группу/канал.";
