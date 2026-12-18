@@ -787,12 +787,34 @@ export default async function handler(req, res) {
   }
 
   // ---------- /NovaAI <запрос> : поиск по Википедии ----------
+  // Текст приветствия / перечня всех функций
+  function novaWelcomeText() {
+    return (
+      "👋 <b>Привет! Я NovaAI Bot</b> — твой универсальный помощник в Telegram!\n\n" +
+      "Что я умею:\n" +
+      "🎵 <code>/NovaAI Music</code> — пришлю музыку файлом (название после команды или отдельным сообщением)\n" +
+      "🧮 <code>/NovaAI Calculator</code> <i>пример</i> — решу пример с объяснением по шагам (например: /NovaAI Calculator 2+2*2)\n" +
+      "🎨 <code>/NovaAI Pictures</code> <i>опиши</i> — сгенерирую картинку (например: /NovaAI Pictures лес зимой)\n" +
+      "🎬 <code>/NovaAI Video</code> <i>опиши</i> — сгенерирую видео (например: /NovaAI Video закат на море)\n" +
+      "✏️ <code>/NovaAI Edit</code> <i>что изменить</i> — отредактирую приложенное фото (нужно фото + команда)\n" +
+      "📚 <code>/NovaAI</code> <i>вопрос</i> — найду ответ (например: /NovaAI холодная война)\n" +
+      "🛡️ <code>/admin</code> — админ-модерация группы (для админов)\n" +
+      "📨 Любое сообщение в личку — перешлю в твою группу/канал\n\n" +
+      "Нажми /start или напиши /NovaAI start — и я снова всё расскажу."
+    );
+  }
+
   async function handleNova(text) {
     const m = text.match(/^\/novaai(?:\s+([\s\S]+))?$/i);
     if (!m) return null;
     const query = m[1] ? m[1].trim() : "";
+    // /NovaAI start (или help/помощь) — поздороваться и рассказать о функциях
+    if (/^(start|старт|help|помощь|справка|команды|menu|меню)$/i.test(query)) {
+      await tgSend({ text: novaWelcomeText() });
+      return { ok: true };
+    }
     if (!query) {
-      await tgSend({ text: "Напиши вопрос после команды.\nПример: /NovaAI холодная война" });
+      await tgSend({ text: "Напиши вопрос после команды.\nПример: /NovaAI холодная война\nА /NovaAI start — приветствие и список функций." });
       return { ok: true };
     }
 
@@ -1424,17 +1446,7 @@ async function sendAudioByName(chatKey, name) {
   }
 
   if (update.message && update.message.text === "/start") {
-    text =
-      "👋 <b>Добро пожаловать в NovaAI Bot!</b>\n\n" +
-      "Что я умею:\n" +
-      "🎵 /NovaAI Music — пришлю музыку файлом (напиши название после команды или отдельным сообщением)\n" +
-      "🧮 /NovaAI Calculator <пример> — решу пример и объясню решение по шагам (например: /NovaAI Calculator 2+2*2)\n" +
-      "🎨 /NovaAI Pictures <опиши> — сгенерирую картинку (например: /NovaAI Pictures лес зимой)\n" +
-      "🎬 /NovaAI Video <опиши> — сгенерирую видео (например: /NovaAI Video кот идёт по снегу)\n" +
-      "✏️ /NovaAI Edit <что изменить> — отредактирую приложенную картинку (нужно фото + текст)\n" +
-      "📚 /NovaAI <вопрос> — найду ответ (например: /NovaAI холодная война)\n" +
-      "🛡️ /admin — админ-модерация группы (для админов)\n" +
-      "📨 Любое сообщение в личку перешлю в твою группу/канал";
+    text = novaWelcomeText();
 
   } else if (update.callback_query && update.callback_query.data === "about") {
     text =
