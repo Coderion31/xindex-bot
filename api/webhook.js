@@ -889,8 +889,9 @@ export default async function handler(req, res) {
       .replace(/"/g, "&quot;");
   }
 
-  // ---------- Администрирование чатов: запрещённые слова, предупреждения, мут/бан ----------
-  // Права: модерацию настраивают только админы группы. Каждый чат независим.
+  // ---------- Администрирование чатов: авто-модерация мата, предупреждения, мут/бан ----------
+  // Бот сам знает типовые маты/грубости (встроенный словарь) и включает модерацию автоматически.
+  // Админы могут добавлять свои слова через /NovaAI admin add и отключать через /NovaAI admin off.
   // Эскалация: 1–2 предупреждения → мут 3 часа → бан 1 день → бан 7 дней → бан 30 дней → вечный.
   const MOD_PENALTIES = [
     { warn: 3, type: "mute", hours: 3, label: "мут на 3 часа" },
@@ -900,9 +901,33 @@ export default async function handler(req, res) {
     { warn: 7, type: "ban", days: 0, label: "вечный бан" }
   ];
 
+  // Встроенный словарь типовых матов и грубостей (в нормализованном виде, без гласных).
+  // Это не «цензура списком», а типичные русские нецензурные корни — бот ругается на «сам» автоматически.
+  const MOD_BUILTIN_WORDS = [
+    "бл*дь", "бл*д", "бля", "бляд", "хуй", "хуя", "хуе", "хуи", "хуё", "пизд", "пиздец", "пздц",
+    "ебал", "ебат", "ебаш", "ёб", "ебан", "ебес", "выеб", "заеб", "наеб", "объеб", "отъеб", "подъеб", "разъеб",
+    "уёб", "еб*н", "муд*к", "мудак", "мудач", "гандон", "гондон", "пидар", "пидор", "петух", "шлюха", "шлюх",
+    "проститутк", "сука", "сук*", "падл", "сволоч", "тварь", "твар", "гад", "козел", "козёл", "осел", "осёл",
+    "долбоеб", "долбаеб", "дебил", "дебильн", "идиот", "идиотск", "кретин", "имбецил", "охрен", "офиге", "ахуе", "афуе",
+    "нах*р", "нахуй", "нафиг", "похуй", "пофиг", "похер", "хер", "хрен", "жопа", "жопу", "гандош", "распизд", "разпизд",
+    "охуен", "охуев", "охуел", "пизда", "пизды", "пизду", "хуйня", "хуета", "херня", "фигня"
+  ];
+
+  // Нормализация текста: нижний регистр, ё→е, удаляем гласные и мусор, оставляем согласные — чтобы ловить «х*й», «хyй», «хуй!!» и т.п.
+  function modNormalize(text) {
+    return String(text || "")
+      .toLowerCase()
+      .replace(/ё/g, "е")
+      .replace(/[аеёиоуыэюя]/g, "")
+      .replace(/[^a-zа-я0-9]/g, "")
+      .replace(/(.)\1+/g, "$1"); // схлопываем повторяющиеся буквы («хуууй» → «хуй»)
+  }
+  // Нормализуем словарь один раз при старте
+  const MOD_BUILTIN_NORM = MOD_BUILTIN_WORDS.map(function (w) { return modNormalize(w); }).filter(Boolean);
+
   function modChatState(st, chatId) {
     st.mod = st.mod || {};
-    if (!st.mod[chatId]) st.mod[chatId] = { enabled: false, words: [], users: {} };
+    if (!st.mod[chatId]) st.mod[chatId] = { enabled: true, words: [], users: {} };
     return st.mod[chatId];
   }
 
@@ -950,13 +975,48 @@ export default async function handler(req, res) {
     }).catch(function () { return null; });
   }
 
-  // Проверка, есть ли в тексте запрещённое слово (регистронезависимо)
+  // Проверка, есть ли в тексте мат/запрещённое слово.
+  // Сначала встроенный словарь (нормализованный), затем пользовательские слова админа.
+  // Возвращает само слово из исходного текста (чтобы в предупреждении был виден реальный мат).
   function modFindBadWord(text, words) {
-    const low = (" " + String(text || "").toLowerCase() + " ");
-    for (let i = 0; i < words.length; i++) {
+    const raw = String(text || "");
+    const norm = modNormalize(raw);
+    if (!norm) return null;
+    // Проверяем встроенный словарь (подстрока в нормализованном тексте)
+    for (let i = 0; i < MOD_BUILTIN_NORM.length; i++) {
+      const w = MOD_BUILTIN_NORM[i];
+      if (w && norm.indexOf(w) !== -1) {
+        // Пытаемся достать из исходного текста непрерывный кусок, который нормализуется в совпавший корень
+        const idx = norm.indexOf(w);
+        let start = idx, end = idx + w.length;
+        // Расширяем границы в нормализованной строке до ближайших разделителей (чтобы взять целое «слово»)
+        while (start > 0 && /[a-zа-я0-9]/.test(norm[start - 1])) start--;
+        while (end < norm.length && /[a-zа-я0-9]/.test(norm[end])) end++;
+        // Находим этот кусок в исходном тексте по «скелету» (без гласных — примерно)
+        const found = extractRough(raw, norm.slice(start, end));
+        return found || MOD_BUILTIN_WORDS[i];
+      }
+    }
+    // Пользовательские слова админа
+    const low = (" " + raw.toLowerCase() + " ");
+    for (let i = 0; i < (words || []).length; i++) {
       const w = String(words[i] || "").trim().toLowerCase();
       if (!w) continue;
       if (low.indexOf(w) !== -1) return w;
+    }
+    return null;
+  }
+  // Достаёт из исходного текста фрагмент, соответствующий нормализованному «скелету» (по позициям токенов)
+  function extractRough(raw, skeleton) {
+    // Строим карту позиций: каждая буква нормализованной строки откуда пришла (грубо — тот же индекс после удаления гласных/мусора)
+    const lowRaw = raw.toLowerCase().replace(/ё/g, "е");
+    const clean = lowRaw.replace(/[^a-zа-я0-9]/g, "");
+    if (clean.indexOf(skeleton) === -1) return null;
+    // Ищем в исходнике токен, который после нормализации содержит skeleton
+    const m = raw.match(/[а-яa-zё]+/gi) || [];
+    for (let i = 0; i < m.length; i++) {
+      const tok = m[i];
+      if (modNormalize(tok).indexOf(skeleton) !== -1) return tok;
     }
     return null;
   }
@@ -1020,10 +1080,11 @@ export default async function handler(req, res) {
       return { ok: true };
     }
     if (sub === "list") {
-      const words = cs.words.length ? cs.words.map(function (w) { return "<code>" + escapeHtml(w) + "</code>"; }).join(", ") : "— пусто —";
+      const words = cs.words.length ? cs.words.map(function (w) { return "<code>" + escapeHtml(w) + "</code>"; }).join(", ") : "— нет своих —";
       await tgSend({
         text: "🛡️ <b>Модерация " + (cs.enabled ? "включена" : "выключена") + "</b>\n\n" +
-          "Запрещённые слова (" + cs.words.length + "):\n" + words +
+          "Бот автоматически следит за матом и грубостью (встроенный словарь).\n" +
+          "Свои слова (" + cs.words.length + "):\n" + words +
           "\n\nЭскалация: 2 предупреждения → мут 3 ч → бан 1 д → бан 7 д → бан 30 д → вечный."
       }).catch(function () { return null; });
       return { ok: true };
@@ -1049,12 +1110,13 @@ export default async function handler(req, res) {
     // Подсказка
     await tgSend({
       text: "🛡️ <b>Админ-модерация</b>\n\n" +
-        "• <code>/NovaAI admin on</code> — включить\n" +
-        "• <code>/NovaAI admin off</code> — выключить\n" +
-        "• <code>/NovaAI admin add слово</code> — добавить слово\n" +
+        "Модерация включена автоматически: бот сам ловит мат и грубость.\n\n" +
+        "• <code>/NovaAI admin off</code> — выключить авто-модерацию\n" +
+        "• <code>/NovaAI admin on</code> — включить снова\n" +
+        "• <code>/NovaAI admin add слово</code> — добавить своё слово\n" +
         "• <code>/NovaAI admin remove слово</code> — убрать слово\n" +
-        "• <code>/NovaAI admin list</code> — список слов и статус\n" +
-        "• <code>/NovaAI admin reset</code> — сбросить всё\n" +
+        "• <code>/NovaAI admin list</code> — статус и список\n" +
+        "• <code>/NovaAI admin reset</code> — сбросить свои слова и счётчики\n" +
         "• <code>/NovaAI admin warn ID</code> — обнулить предупреждения\n\n" +
         "Эскалация: 1–2 раза предупреждение, 3-й — мут 3 часа, 4-й — бан 1 день, дальше 7/30 дней, потом вечный."
     }).catch(function () { return null; });
@@ -1074,7 +1136,7 @@ export default async function handler(req, res) {
 
     const st = await stateRead();
     const cs = modChatState(st, chatId);
-    if (!cs.enabled || !cs.words || !cs.words.length) return false;
+    if (!cs.enabled) return false;
 
     const text = message.text || message.caption || "";
     const bad = modFindBadWord(text, cs.words);
