@@ -13,7 +13,7 @@ Telegram-бот с приветствием по `/start` и кнопками-с
 - `/NovaAI Music [название]` — присылает аудиофайл по названию
 - `/NovaAI <вопрос>` — находит ответ в Википедии
 - `/NovaAI admin` — админ-модерация группы (только для админов)
-- Любой текст — короткий ответ
+- Обычный текст в личке бот пересылает в чат из `FORWARD_TO_CHAT_ID`, если адресат настроен.
 
 ### Админ-модерация чатов (`/NovaAI admin`)
 
@@ -115,6 +115,11 @@ Telegram-бот с приветствием по `/start` и кнопками-с
 | Переменная | Описание | Пример |
 |---|---|---|
 | `TELEGRAM_TOKEN` | Токен бота от @BotFather | `123456:ABC...` |
+| `BOT_WEBHOOK_SECRET` | Случайный секрет для проверки запросов Telegram, 1–256 символов из `A–Z`, `a–z`, `0–9`, `_`, `-` | Задайте в Vercel и при регистрации webhook |
+| `FORWARD_TO_CHAT_ID` | Чат назначения для сообщений из лички | ID группы или канала |
+| `STATE_REPO` | Репозиторий с файлом `state.json` | `Coderion31/xindex-bot-state` |
+| `GITHUB_STATE_TOKEN` | Доступ на чтение и запись Contents в репозитории состояния | Секрет Vercel |
+| `POLLINATIONS_KEY` | Ключ сервиса генерации медиа | Секрет Vercel |
 | `GAMES_URL` | Ссылка на сервис игр | `https://example.com/games` |
 | `MUSIC_URL` | Ссылка на сервис музыки | `https://example.com/music` |
 
@@ -126,13 +131,11 @@ Telegram-бот с приветствием по `/start` и кнопками-с
 2. Нажми **Import** у репозитория `Coderion31/xindex-bot` (сначала подключи GitHub к Vercel).
 3. В разделе **Environment Variables** добавь:
    - `TELEGRAM_TOKEN` — токен бота
+   - `BOT_WEBHOOK_SECRET` — секрет вебхука
    - `GAMES_URL` — ссылка на сервис игр
    - `MUSIC_URL` — ссылка на сервис музыки
 4. **Deploy**. Платформа сама соберёт `api/webhook.js` (Framework: Other, там есть `vercel.json`).
-5. После деплоя задай webhook:
-   ```
-   https://api.telegram.org/bot<TOKEN>/setWebhook?url=https://<ваш-проект>.vercel.app/api/webhook
-   ```
+5. Зарегистрируй webhook по инструкции ниже.
 
 ### Вариант Б — GitHub Actions (после первого деплоя через Vercel)
 
@@ -145,18 +148,19 @@ Telegram-бот с приветствием по `/start` и кнопками-с
 
 ## Webhook и проверка
 
-```bash
-# Установить webhook (после деплоя):
-curl "https://api.telegram.org/bot<TOKEN>/setWebhook?url=https://<ваш-проект>.vercel.app/api/webhook"
+При обновлении действующего бота сначала добавь секрет в окружение Production в Vercel. Перед переключением версии повторно зарегистрируй текущий HTTPS-адрес вебхука с тем же секретом. Старая версия принимает новый заголовок, а новая проверяет его до обработки сообщения. GET на адрес вебхука служит для проверки доступности.
 
-# Проверить:
-curl "https://api.telegram.org/bot<TOKEN>/getWebhookInfo"
+В Bash задай переменные `TELEGRAM_TOKEN`, `BOT_WEBHOOK_SECRET` и `WEBHOOK_URL` (полный HTTPS-адрес с путём `/api/webhook`). Выполни:
+
+```bash
+curl --fail-with-body --request POST \
+  --data-urlencode "url=$WEBHOOK_URL" \
+  --data-urlencode "secret_token=$BOT_WEBHOOK_SECRET" \
+  "https://api.telegram.org/bot${TELEGRAM_TOKEN}/setWebhook"
 ```
 
-После этого открой бота в Telegram, нажми **Start** — придёт приветствие с кнопками.
+Проверь, что Telegram вернул `"ok": true`. После деплоя отправь боту `/start`.
 
 ## Локальный запуск
 
-```bash
-TELEGRAM_TOKEN=... GAMES_URL=... MUSIC_URL=... node api/webhook.js
-```
+Из корня проекта запусти `vercel dev` с установленным Vercel CLI и переменными окружения. Обработчик доступен по пути `/api/webhook`.
