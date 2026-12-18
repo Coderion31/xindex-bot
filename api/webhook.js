@@ -330,7 +330,7 @@ function calcSolve(input) {
 
 export default async function handler(req, res) {
   const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN || "";
-  const GAMES_URL = process.env.GAMES_URL || "https://coderion31.github.io/xindex-music/";
+  const GAMES_URL = process.env.GAMES_URL;
   const MUSIC_URL = process.env.MUSIC_URL || "https://coderion31.github.io/xindex-music/";
 
   if (!TELEGRAM_TOKEN) {
@@ -339,70 +339,26 @@ export default async function handler(req, res) {
   }
 
   if (req.method === "GET") {
-    const setupKey = typeof req.query === "object" && req.query ? (req.query.setup || "") : "";
-    const expected = process.env.BOT_WEBHOOK_SECRET || "";
-    if (setupKey && expected && setupKey === expected) {
-      if (req.query && req.query.testnova) {
-        try {
-          const q = req.query.testnova;
-          const enc = encodeURIComponent(q);
-          const searchRes = await fetch(
-            "https://ru.wikipedia.org/w/api.php?action=query&list=search&srsearch=" + enc +
-            "&srlimit=3&format=json&origin=*&utf8=1",
-            { headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" } }
-          );
-          const searchJson = await searchRes.json();
-          const hits = searchJson && searchJson.query && searchJson.query.search ? searchJson.query.search : [];
-          if (!hits.length) { res.status(200).json({ ok: true, found: 0 }); return; }
-          const topTitle = hits[0].title;
-          const extractRes = await fetch(
-            "https://ru.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=" +
-            encodeURIComponent(topTitle) + "&format=json&origin=*&utf8=1&exintro=1&exlimit=1",
-            { headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" } }
-          );
-          const extractJson = await extractRes.json();
-          const pages = extractJson && extractJson.query && extractJson.query.pages ? extractJson.query.pages : {};
-          let extract = "";
-          for (const k in pages) { if (pages[k] && pages[k].extract) { extract = pages[k].extract; break; } }
-          res.status(200).json({
-            ok: true,
-            query: q,
-            top: topTitle,
-            snippet: extract.trim().slice(0, 400)
-          });
-          return;
-        } catch (e) {
-          res.status(502).json({ ok: false, error: String(e && e.message || e) });
-          return;
-        }
-      }
-      try {
-        const base = "https://api.telegram.org/bot" + TELEGRAM_TOKEN;
-        const u = new URL(base + "/setWebhook");
-        u.searchParams.set("url", "https://" + (req.headers && req.headers.host || "") + "/api/webhook");
-        const r = await fetch(u.toString(), { method: "POST" });
-        const j = await r.json();
-        const info = await (await fetch(base + "/getWebhookInfo")).json();
-        let me = null;
-        try { me = await (await fetch(base + "/getMe")).json(); } catch (e) { me = { error: String(e) }; }
-        res.status(200).json({
-          set: j,
-          info: info && info.result ? { url: info.result.url, pending: info.result.pending_update_count, last_error: info.result.last_error_message || null } : null,
-          bot: me && me.result ? { username: me.result.username, name: me.result.first_name, id: me.result.id } : me
-        });
-        return;
-      } catch (e) {
-        res.status(502).json({ ok: false, error: String(e && e.message || e) });
-        return;
-      }
-    }
     res.status(200).send("NovaAI Bot webhook is running.");
     return;
   }
 
+  if (req.method !== "POST") {
+    res.setHeader("Allow", "GET, POST");
+    return res.status(405).json({ ok: false });
+  }
+  const secret = process.env.BOT_WEBHOOK_SECRET;
+  if (!secret) return res.status(503).json({ ok: false });
+  if (req.headers?.["x-telegram-bot-api-secret-token"] !== secret) {
+    return res.status(403).json({ ok: false });
+  }
+
   let update;
   try {
-    update = req.body;
+    update = typeof req.body === "string" ? JSON.parse(req.body) : req.body;
+    if (!update || !Number.isSafeInteger(update.update_id)) {
+      return res.status(400).json({ ok: false, error: "invalid update" });
+    }
   } catch (e) {
     res.status(400).json({ ok: false, error: "bad json" });
     return;
@@ -684,7 +640,7 @@ export default async function handler(req, res) {
 
   // ---------- /NovaAI Edit <что изменить> : редактирование приложенной картинки ----------
   async function handleEdit(message) {
-    const msgText = message && message.text ? String(message.text) : "";
+    const msgText = message.caption || message.text || "";
     const m = msgText.match(/^\/novaai\s+edit(?:\s+([\s\S]+))?$/i);
     if (!m) return null;
 
@@ -755,9 +711,9 @@ export default async function handler(req, res) {
         return { ok: true };
       }
 
-      let resultBlob = await editResp.blob();
+      let resultBlob;
       // OpenAI-совместимый эндпоинт может вернуть JSON с b64_json
-      if (resultBlob && resultBlob.size > 0 && (editResp.headers.get("content-type") || "").indexOf("application/json") !== -1) {
+      if ((editResp.headers.get("content-type") || "").indexOf("application/json") !== -1) {
         const jr = await editResp.json().catch(function () { return null; });
         let b64 = "";
         if (jr && jr.data && jr.data[0]) b64 = jr.data[0].b64_json || "";
@@ -767,6 +723,8 @@ export default async function handler(req, res) {
           for (let bi = 0; bi < bin.length; bi++) bytes[bi] = bin.charCodeAt(bi);
           resultBlob = new Blob([bytes], { type: "image/jpeg" });
         }
+      } else {
+        resultBlob = await editResp.blob();
       }
       if (!resultBlob || resultBlob.size < 1000) {
         await tgSend({ text: "Результат редактирования пустой — попробуй ещё раз." }).catch(function () { return null; });
@@ -788,6 +746,13 @@ export default async function handler(req, res) {
 
   // ---------- /NovaAI <запрос> : поиск по Википедии ----------
   // Текст приветствия / перечня всех функций
+  function welcomeKeyboard() {
+    const buttons = [];
+    if (GAMES_URL) buttons.push({ text: "🎮 Игры", url: GAMES_URL });
+    buttons.push({ text: "🎵 Музыка", url: MUSIC_URL });
+    return { inline_keyboard: [buttons, [{ text: "ℹ️ О сервисах", callback_data: "about" }]] };
+  }
+
   function novaWelcomeText() {
     return (
       "👋 <b>Привет! Я NovaAI Bot</b> — твой универсальный помощник в Telegram!\n\n" +
@@ -799,7 +764,7 @@ export default async function handler(req, res) {
       "✏️ <code>/NovaAI Edit</code> <i>что изменить</i> — отредактирую приложенное фото (нужно фото + команда)\n" +
       "📚 <code>/NovaAI</code> <i>вопрос</i> — найду ответ (например: /NovaAI холодная война)\n" +
       "🛡️ <code>/NovaAI admin</code> — админ-модерация группы (для админов)\n" +
-      "📨 Любое сообщение в личку — перешлю в твою группу/канал\n\n" +
+      "📨 Любое сообщение в личку — перешлю в настроенный чат\n\n" +
       "Нажми /start или напиши /NovaAI start — и я снова всё расскажу."
     );
   }
@@ -810,7 +775,7 @@ export default async function handler(req, res) {
     const query = m[1] ? m[1].trim() : "";
     // /NovaAI start (или help/помощь) — поздороваться и рассказать о функциях
     if (/^(start|старт|help|помощь|справка|команды|menu|меню)$/i.test(query)) {
-      await tgSend({ text: novaWelcomeText() });
+      await tgSend({ text: novaWelcomeText(), reply_markup: welcomeKeyboard() });
       return { ok: true };
     }
     if (!query) {
@@ -829,7 +794,7 @@ export default async function handler(req, res) {
       const searchJson = await searchRes.json();
       const hits = searchJson && searchJson.query && searchJson.query.search ? searchJson.query.search : [];
       if (!hits.length) {
-        await tgSend({ text: "Ничего не нашёл по запросу: " + query + ".\nПопробуй другую формулировку." });
+        await tgSend({ text: "Ничего не нашёл по запросу: " + escapeHtml(query) + ".\nПопробуй другую формулировку." });
         return { ok: true };
       }
 
@@ -845,13 +810,10 @@ export default async function handler(req, res) {
       for (const k in pages) { if (pages[k] && pages[k].extract) { extract = pages[k].extract; break; } }
 
       // Короткий ответ, но не обрываем на полуслове — по предложениям
-      function stripDiacritics(s) {
-        return String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "");
-      }
       const wikiLink = "https://ru.wikipedia.org/wiki/" + encodeURIComponent(topTitle.replace(/ /g, "_"));
-      let answer = "<b>" + escapeHtml(stripDiacritics(topTitle)) + "</b>\n";
+      let answer = "<b>" + escapeHtml(topTitle) + "</b>\n";
       if (extract) {
-        const clean = stripDiacritics(extract.trim().replace(/\s+/g, " "));
+        const clean = extract.trim().replace(/\s+/g, " ");
         // Разбиваем на предложения (сохраняя знаки препинания)
         const sentences = clean.match(/[^.!?]+[.!?]+/g) || [clean];
         let picked = "";
@@ -945,13 +907,13 @@ export default async function handler(req, res) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ chat_id: chatId })
       }).catch(function () { return null; });
-      if (!r) return false;
+      if (!r) return null;
       const j = await r.json().catch(function () { return null; });
       if (j && j.ok && j.result) {
         return j.result.some(function (a) { return a && a.user && String(a.user.id) === String(userId); });
       }
-      return false;
-    } catch (e) { return false; }
+      return null;
+    } catch (e) { return null; }
   }
 
   async function tgRestrict(chatId, userId, untilUnix) {
@@ -1219,7 +1181,7 @@ export default async function handler(req, res) {
     const chatId = String(chat.id);
 
     // Админы не модерятся
-    if (await isChatAdmin(chatId, from.id)) return false;
+    if ((await isChatAdmin(chatId, from.id)) !== false) return false;
 
     const st = await stateRead();
     const cs = modChatState(st, chatId);
@@ -1242,6 +1204,9 @@ export default async function handler(req, res) {
 
     const firstName = from.first_name || ("Пользователь " + from.id);
 
+    if (penalty?.type === "ban" && penalty.days === 0) us.warn = 0;
+    await stateWrite(st);
+
     if (isWarningOnly) {
       const nextLabel = MOD_PENALTIES[0].label;
       await tgSend({
@@ -1250,18 +1215,24 @@ export default async function handler(req, res) {
       }).catch(function () { return null; });
     } else if (penalty && penalty.type === "mute") {
       const until = Math.floor(Date.now() / 1000) + penalty.hours * 3600;
-      await tgRestrict(chatId, from.id, until);
+      const action = await tgRestrict(chatId, from.id, until);
+      if (!action?.ok || !(await action.json()).ok) {
+        await tgSend({ text: "Не удалось применить наказание. Проверь права бота в группе." });
+        return true;
+      }
       await tgSend({
         text: "🔇 <b>" + escapeHtml(firstName) + "</b>, ты получил " + penalty.label + " за слово «" + escapeHtml(bad) + "» (нарушение №" + warnCount + ")."
       }).catch(function () { return null; });
     } else if (penalty && penalty.type === "ban") {
       const until = penalty.days > 0 ? Math.floor(Date.now() / 1000) + penalty.days * 86400 : 0; // 0 = навсегда
-      await tgBan(chatId, from.id, until);
+      const action = await tgBan(chatId, from.id, until);
+      if (!action?.ok || !(await action.json()).ok) {
+        await tgSend({ text: "Не удалось применить наказание. Проверь права бота в группе." });
+        return true;
+      }
       await tgSend({
         text: "🚫 <b>" + escapeHtml(firstName) + "</b> получает " + penalty.label + " за слово «" + escapeHtml(bad) + "» (нарушение №" + warnCount + ")."
       }).catch(function () { return null; });
-      // Обнуляем счётчик после вечного бана — чисто чтобы не расти бесконечно
-      if (penalty.days === 0) us.warn = 0;
     }
 
     // Пробуем удалить сообщение (если бот админ — сработает; иначе проигнорируем)
@@ -1273,7 +1244,6 @@ export default async function handler(req, res) {
       }).catch(function () { return null; });
     }
 
-    await stateWrite(st);
     return true;
   }
 
@@ -1291,39 +1261,36 @@ export default async function handler(req, res) {
     return new TextDecoder().decode(bytes);
   }
 
+  const stateUrl = "https://api.github.com/repos/" +
+    (process.env.STATE_REPO || "Coderion31/xindex-bot-state") + "/contents/state.json";
+  const stateHeaders = { "User-Agent": "NovaAIBot" };
+  if (process.env.GITHUB_STATE_TOKEN) stateHeaders.Authorization = "Bearer " + process.env.GITHUB_STATE_TOKEN;
+  let stateSha;
+
   async function stateRead() {
-    try {
-      const repo = process.env.STATE_REPO || "Coderion31/xindex-bot-state";
-      const tok = process.env.GITHUB_STATE_TOKEN || "";
-      const r = await fetch("https://api.github.com/repos/" + repo + "/contents/state.json", {
-        headers: { Authorization: "Bearer " + tok, "User-Agent": "NovaAIBot/1.0", Accept: "application/vnd.github+json" }
-      });
-      if (!r.ok) return {};
-      const j = await r.json();
-      return JSON.parse(b64dec(j.content));
-    } catch (e) { return {}; }
+    const response = await fetch(stateUrl, { headers: stateHeaders });
+    if (response.status === 404) {
+      stateSha = undefined;
+      return {};
+    }
+    if (!response.ok) throw new Error("Cannot read bot state: HTTP " + response.status);
+    const file = await response.json();
+    if (!file.sha) throw new Error("Missing bot state revision");
+    stateSha = file.sha;
+    return JSON.parse(b64dec(file.content));
   }
 
   async function stateWrite(obj) {
-    try {
-      const repo = process.env.STATE_REPO || "Coderion31/xindex-bot-state";
-      const tok = process.env.GITHUB_STATE_TOKEN || "";
-      const read = await fetch("https://api.github.com/repos/" + repo + "/contents/state.json", {
-        headers: { Authorization: "Bearer " + tok, "User-Agent": "NovaAIBot/1.0", Accept: "application/vnd.github+json" }
-      });
-      const cur = read.ok ? await read.json() : { sha: null };
-      const body = {
-        message: "state " + Date.now(),
+    const response = await fetch(stateUrl, {
+      method: "PUT",
+      headers: { ...stateHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message: "Update bot state",
         content: b64enc(JSON.stringify(obj)),
-        sha: cur.sha || undefined
-      };
-      const w = await fetch("https://api.github.com/repos/" + repo + "/contents/state.json", {
-        method: "PUT",
-        headers: { Authorization: "Bearer " + tok, "User-Agent": "NovaAIBot/1.0", "Content-Type": "application/json", Accept: "application/vnd.github+json" },
-        body: JSON.stringify(body)
-      });
-      return w.ok;
-    } catch (e) { return false; }
+        sha: stateSha
+      })
+    });
+    if (!response.ok) throw new Error("Cannot save bot state: HTTP " + response.status);
   }
 
   // ---------- /NovaAI Music : поиск аудио в Wikimedia Commons ----------
@@ -1348,6 +1315,8 @@ export default async function handler(req, res) {
       return { ok: true };
     }
 
+    if (msgText.startsWith("/")) return null;
+
     // Если ждём название и пришло обычное сообщение — ищем
     const st = await stateRead();
     const pend = st.music_pending && st.music_pending[chatKey];
@@ -1361,19 +1330,19 @@ export default async function handler(req, res) {
     return null;
   }
 
-async function sendAudioByName(chatKey, name) {
+  async function sendAudioByName(chatKey, name) {
     const q = name.trim();
     if (!q) {
       await tgSend({ text: "Название трека?" });
       return;
     }
-    await tgSend({ text: "Ищу: " + q }).catch(function () { return null; });
+    await tgSend({ text: "Ищу: " + escapeHtml(q) }).catch(function () { return null; });
     try {
       // 1) Ищем в Wikimedia Commons, 2) фолбэк Internet Archive
       let candidates = await commonsFind(q);
       if (!candidates || !candidates.length) candidates = await archiveFind(q);
       if (!candidates || !candidates.length) {
-        await tgSend({ text: "Не нашёл аудио по запросу: " + q + ".\nПопробуй другое название (лучше по-английски): например /NovaAI Music relaxing music" });
+        await tgSend({ text: "Не нашёл аудио по запросу: " + escapeHtml(q) + ".\nПопробуй другое название (лучше по-английски): например /NovaAI Music relaxing music" });
         return;
       }
       // 3) Скачиваем файл и загружаем в Telegram multipart-ом; пробуем по очереди
@@ -1489,6 +1458,11 @@ async function sendAudioByName(chatKey, name) {
 
   // ---------- Маршрутизация ----------
   let text = "";
+  if (update.message?.caption) {
+    if (await runModeration(update.message) || await handleEdit(update.message)) {
+      return res.status(200).json({ ok: true });
+    }
+  }
   if (update.message && update.message.text) {
     // Админ-команды (только для админов группы)
     const adminCmd = await handleAdminCommand(update.message);
@@ -1559,8 +1533,8 @@ async function sendAudioByName(chatKey, name) {
         await tgSend({
           text: "Чтобы я пересылал твои сообщения в группу/канал, задай ID чата.\n\n" +
             "1. Добавь меня администратором в группу/канал.\n" +
-            "2. Напиши мне: /forward_info — я покажу ID последнего чата, где меня добавили.\n" +
-            "3. Скажи мне этот ID — я пропишу его в настройках."
+            "2. Отправь /forward_info в нужной группе — я покажу её ID.\n" +
+            "3. Укажи этот ID в переменной FORWARD_TO_CHAT_ID."
         }).catch(function () { return null; });
         res.status(200).json({ ok: true });
         return;
@@ -1571,11 +1545,14 @@ async function sendAudioByName(chatKey, name) {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           chat_id: FORWARD_TO,
-          text: msgText,
-          parse_mode: "HTML"
+          text: msgText
         })
       }).catch(function () { return null; });
-      res.status(200).json({ ok: true, forwarded: true });
+      const sent = r && r.ok && await r.json().catch(() => null);
+      if (!sent?.ok) {
+        await tgSend({ text: "Не удалось переслать сообщение. Проверь настройки чата назначения." });
+      }
+      res.status(200).json({ ok: true, forwarded: Boolean(sent?.ok) });
       return;
     }
   }
@@ -1597,9 +1574,14 @@ async function sendAudioByName(chatKey, name) {
   }
 
   if (update.message && update.message.text === "/start") {
-    text = novaWelcomeText();
+    await tgSend({ text: novaWelcomeText(), reply_markup: welcomeKeyboard() });
+    return res.status(200).json({ ok: true });
 
   } else if (update.callback_query && update.callback_query.data === "about") {
+    await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/answerCallbackQuery", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ callback_query_id: update.callback_query.id })
+    });
     text =
       "ℹ️ <b>О сервисах</b>\n\n" +
       "🎮 Сервис игр — это наше игровое пространство.\n" +
@@ -1610,11 +1592,11 @@ async function sendAudioByName(chatKey, name) {
       "Привет! Я бот NovaAI.\n\n" +
       "Команды:\n" +
       "/start — приветствие и наши сервисы\n" +
-      "/NovaAI Calculator <пример> — решить пример с объяснением (например: /NovaAI Calculator (8-3)*4^2)\n" +
-      "/NovaAI Pictures <опиши> — сгенерировать картинку (например: /NovaAI Pictures кот в шляпе)\n" +
-      "/NovaAI Video <опиши> — сгенерировать видео (например: /NovaAI Video закат на море)\n" +
-      "/NovaAI Edit <что изменить> — отредактировать приложенную картинку\n" +
-      "/NovaAI <вопрос> — я найду ответ\n" +
+      "/NovaAI Calculator &lt;пример&gt; — решить пример с объяснением (например: /NovaAI Calculator (8-3)*4^2)\n" +
+      "/NovaAI Pictures &lt;опиши&gt; — сгенерировать картинку (например: /NovaAI Pictures кот в шляпе)\n" +
+      "/NovaAI Video &lt;опиши&gt; — сгенерировать видео (например: /NovaAI Video закат на море)\n" +
+      "/NovaAI Edit &lt;что изменить&gt; — отредактировать приложенную картинку\n" +
+      "/NovaAI &lt;вопрос&gt; — я найду ответ\n" +
       "/NovaAI admin — админ-модерация группы (для админов)\n" +
       "/forward_info — узнать ID группы/канала для пересылки\n\n" +
       "Напиши что-нибудь в личку — перешлю твоё сообщение в группу/канал.";
