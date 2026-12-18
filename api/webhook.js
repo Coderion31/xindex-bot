@@ -1,3 +1,6 @@
+import { getCache } from "@vercel/functions";
+import { createHash, randomBytes } from "node:crypto";
+
 // ============================================================
 // /NovaAI Calculator: безопасный калькулятор с пошаговым решением
 // Собственный парсер без eval — ничего не выполняется кроме арифметики.
@@ -349,6 +352,27 @@ export default async function handler(req, res) {
   if (req.method !== "POST") {
     res.setHeader("Allow", "GET, POST");
     return res.status(405).json({ ok: false });
+  }
+  // Только короткоживущие данные соединения. Пользовательская сессия хранится на ПК.
+  const deviceHash = process.env.MUSIC_DEVICE_HASH;
+  const relayCache = deviceHash && getCache({ namespace: "xindex-music-" + deviceHash.slice(0, 20) });
+  const deviceHeader = req.headers?.["x-xindex-device"];
+  if (deviceHeader !== undefined) {
+    if (!deviceHash || typeof deviceHeader !== "string" ||
+        createHash("sha256").update(deviceHeader).digest("hex") !== deviceHash) {
+      return res.status(403).json({ ok: false });
+    }
+    const id = req.body?.id;
+    if (!Number.isSafeInteger(id) || id < 1 || typeof req.body.online !== "boolean") {
+      return res.status(400).json({ ok: false });
+    }
+    if (req.body.online) {
+      await relayCache.set("online", id, { ttl: 100 });
+      if (await relayCache.get("online") !== id) return res.status(503).json({ ok: false });
+    } else if (await relayCache.get("online") === id) {
+      await relayCache.delete("online");
+    }
+    return res.status(200).json({ ok: true });
   }
   const secret = process.env.BOT_WEBHOOK_SECRET;
   if (!secret) return res.status(503).json({ ok: false });
@@ -1428,6 +1452,76 @@ export default async function handler(req, res) {
     return response.json();
   }
 
+  async function acceptMusicReply(message) {
+    const reply = message.reply_to_message;
+    const job = reply?.text?.match(/^\/xfind ([a-f0-9]{32})\n/);
+    if (!job || !relayCache || message.chat.type !== "private" ||
+        String(reply.from?.id) !== TELEGRAM_TOKEN.split(":")[0]) return;
+    const key = "task-" + job[1];
+    const expected = await relayCache.get(key);
+    if (!expected || expected !== message.from?.id || message.chat.id !== expected) return;
+
+    let result = { status: "miss" };
+    if (message.audio?.file_id) {
+      result = { status: "audio", file: message.audio.file_id };
+    } else if (message.text?.startsWith("/xmusic ")) {
+      let tracks;
+      try {
+        tracks = JSON.parse(message.text.slice(8));
+      } catch {
+        return;
+      }
+      if (!Array.isArray(tracks)) return;
+      const valid = tracks.filter(item => item && typeof item.channel === "string" &&
+        /^[a-zA-Z]\w{3,31}$/.test(item.channel) && Number.isSafeInteger(item.id) && item.id > 0 &&
+        typeof item.label === "string" && item.label.trim()).slice(0, 5);
+      if (valid.length) result = { status: "choices", tracks: valid };
+    }
+    await relayCache.set("answer-" + job[1], result, { ttl: 30 });
+    await relayCache.delete(key);
+  }
+
+  async function requestAccountTrack(task, thread) {
+    if (!relayCache) return false;
+    const relayId = await relayCache.get("online");
+    if (!Number.isSafeInteger(relayId) || relayId <= 0) return false;
+    // Только поисковый запрос и одноразовый номер, без данных чата заказчика.
+    const nonce = randomBytes(16).toString("hex");
+    await relayCache.set("task-" + nonce, relayId, { ttl: 30 });
+    const queued = await telegramMusicRequest("sendMessage", {
+      chat_id: relayId, disable_notification: true,
+      text: "/xfind " + nonce + "\n" + JSON.stringify(task),
+      link_preview_options: { is_disabled: true }
+    });
+    if (!queued?.ok) return false;
+    const deadline = Date.now() + 18000;
+    while (Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 750));
+      const answer = await relayCache.get("answer-" + nonce);
+      if (!answer) continue;
+      if (answer.status === "audio") {
+        const sent = await telegramMusicRequest("sendAudio", {
+          chat_id: chatId, message_thread_id: thread, audio: answer.file
+        });
+        return Boolean(sent?.ok);
+      }
+      if (answer.status === "choices") {
+        const rows = answer.tracks.map(item => [{
+          text: item.label.slice(0, 80),
+          callback_data: "track:" + item.channel + ":" + item.id
+        }]);
+        const sent = await tgSend({
+          text: "Нашёл несколько записей. Выбери трек.",
+          message_thread_id: thread,
+          reply_markup: { inline_keyboard: rows }
+        });
+        return Boolean(sent?.ok);
+      }
+      return false;
+    }
+    return false;
+  }
+
   async function copyTelegramTrack(tracks, thread) {
     for (const track of tracks.slice(0, 3)) {
       const result = await telegramMusicRequest("copyMessage", {
@@ -1465,6 +1559,7 @@ export default async function handler(req, res) {
       channel, messageId: Number(id), title: button.text, page: "https://t.me/" + channel + "/" + id
     };
     const thread = message.is_topic_message ? message.message_thread_id : undefined;
+    if (await requestAccountTrack({ channel, id: track.messageId }, thread).catch(() => false)) return;
     if (!await copyTelegramTrack([track], thread)) await sendTrackLink(track, thread);
   }
 
@@ -1492,6 +1587,10 @@ export default async function handler(req, res) {
     const exact = tracks.filter(track => track.score >= 2);
     const knownArtists = new Set(exact.filter(track => track.artist).map(track => musicKey(track.artist)));
     if (exact.length && knownArtists.size <= 1) {
+      const first = exact[0];
+      if (await requestAccountTrack({ channel: first.channel, id: first.messageId }, thread).catch(() => false)) {
+        return { handled: true };
+      }
       if (await copyTelegramTrack(exact, thread)) return { handled: true };
       if (!channel) return { original: exact[0] };
       await sendTrackLink(exact[0], thread);
@@ -1538,6 +1637,7 @@ export default async function handler(req, res) {
     }
 
     await say("🔎 Ищу: " + escapeHtml(name)).catch(() => null);
+    if (await requestAccountTrack({ name, channel: source?.[1] }, thread).catch(() => false)) return;
     const telegram = await searchTelegramMusic(query, title || name, source?.[1], thread);
     if (telegram.handled) return;
 
@@ -1733,6 +1833,11 @@ export default async function handler(req, res) {
 
   // ---------- Маршрутизация ----------
   let text = "";
+  if (update.message?.reply_to_message?.text?.startsWith("/xfind ") &&
+      (update.message.audio || update.message.text?.startsWith("/xmusic"))) {
+    await acceptMusicReply(update.message);
+    return res.status(200).json({ ok: true });
+  }
   if (update.callback_query?.data?.startsWith("track:")) {
     await handleTrackChoice(update.callback_query);
     return res.status(200).json({ ok: true });
