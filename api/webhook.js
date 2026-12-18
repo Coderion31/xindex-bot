@@ -798,7 +798,7 @@ export default async function handler(req, res) {
       "🎬 <code>/NovaAI Video</code> <i>опиши</i> — сгенерирую видео (например: /NovaAI Video закат на море)\n" +
       "✏️ <code>/NovaAI Edit</code> <i>что изменить</i> — отредактирую приложенное фото (нужно фото + команда)\n" +
       "📚 <code>/NovaAI</code> <i>вопрос</i> — найду ответ (например: /NovaAI холодная война)\n" +
-      "🛡️ <code>/admin</code> — админ-модерация группы (для админов)\n" +
+      "🛡️ <code>/NovaAI admin</code> — админ-модерация группы (для админов)\n" +
       "📨 Любое сообщение в личку — перешлю в твою группу/канал\n\n" +
       "Нажми /start или напиши /NovaAI start — и я снова всё расскажу."
     );
@@ -963,12 +963,14 @@ export default async function handler(req, res) {
 
   async function handleAdminCommand(message) {
     const msgText = message && message.text ? String(message.text) : "";
-    if (msgText.indexOf("/admin") !== 0) return null;
+    const m = msgText.match(/^\/novaai\s+admin(?:\s+([\s\S]+))?$/i);
+    if (!m) return null;
+    const rest = (m[1] || "").trim();
     const chat = message.chat || {};
     const from = message.from || {};
     // Только группы и админы
     if (chat.type === "private") {
-      await tgSend({ text: "Команда /admin работает только в группах, где я админ." }).catch(function () { return null; });
+      await tgSend({ text: "Команда /NovaAI admin работает только в группах, где я админ." }).catch(function () { return null; });
       return { ok: true };
     }
     const chatId = String(chat.id);
@@ -979,8 +981,8 @@ export default async function handler(req, res) {
 
     const st = await stateRead();
     const cs = modChatState(st, chatId);
-    const parts = msgText.split(/\s+/);
-    const sub = (parts[1] || "").toLowerCase();
+    const parts = rest.split(/\s+/);
+    const sub = (parts[0] || "").toLowerCase();
 
     if (sub === "on") {
       cs.enabled = true;
@@ -995,9 +997,9 @@ export default async function handler(req, res) {
       return { ok: true };
     }
     if (sub === "add") {
-      const word = parts.slice(2).join(" ").trim().toLowerCase();
+      const word = parts.slice(1).join(" ").trim().toLowerCase();
       if (!word) {
-        await tgSend({ text: "Напиши слово после /admin add: <code>/admin add дурак</code>" }).catch(function () { return null; });
+        await tgSend({ text: "Напиши слово после add: <code>/NovaAI admin add дурак</code>" }).catch(function () { return null; });
         return { ok: true };
       }
       if (cs.words.indexOf(word) === -1) cs.words.push(word);
@@ -1006,7 +1008,7 @@ export default async function handler(req, res) {
       return { ok: true };
     }
     if (sub === "remove") {
-      const word = parts.slice(2).join(" ").trim().toLowerCase();
+      const word = parts.slice(1).join(" ").trim().toLowerCase();
       const idx = cs.words.indexOf(word);
       if (idx === -1) {
         await tgSend({ text: "Такого слова нет в списке." }).catch(function () { return null; });
@@ -1033,8 +1035,8 @@ export default async function handler(req, res) {
       await tgSend({ text: "🔄 Сбросил список слов и счётчики предупреждений." }).catch(function () { return null; });
       return { ok: true };
     }
-    if (sub === "warn" && parts[2]) {
-      const userId = parts[2].replace(/[^0-9-]/g, "");
+    if (sub === "warn" && parts[1]) {
+      const userId = parts[1].replace(/[^0-9-]/g, "");
       if (userId) {
         const us = modUserState(cs, userId);
         us.warn = 0;
@@ -1047,13 +1049,13 @@ export default async function handler(req, res) {
     // Подсказка
     await tgSend({
       text: "🛡️ <b>Админ-модерация</b>\n\n" +
-        "• <code>/admin on</code> — включить\n" +
-        "• <code>/admin off</code> — выключить\n" +
-        "• <code>/admin add слово</code> — добавить слово\n" +
-        "• <code>/admin remove слово</code> — убрать слово\n" +
-        "• <code>/admin list</code> — список слов и статус\n" +
-        "• <code>/admin reset</code> — сбросить всё\n" +
-        "• <code>/admin warn ID</code> — обнулить предупреждения\n\n" +
+        "• <code>/NovaAI admin on</code> — включить\n" +
+        "• <code>/NovaAI admin off</code> — выключить\n" +
+        "• <code>/NovaAI admin add слово</code> — добавить слово\n" +
+        "• <code>/NovaAI admin remove слово</code> — убрать слово\n" +
+        "• <code>/NovaAI admin list</code> — список слов и статус\n" +
+        "• <code>/NovaAI admin reset</code> — сбросить всё\n" +
+        "• <code>/NovaAI admin warn ID</code> — обнулить предупреждения\n\n" +
         "Эскалация: 1–2 раза предупреждение, 3-й — мут 3 часа, 4-й — бан 1 день, дальше 7/30 дней, потом вечный."
     }).catch(function () { return null; });
     return { ok: true };
@@ -1464,7 +1466,7 @@ async function sendAudioByName(chatKey, name) {
       "/NovaAI Video <опиши> — сгенерировать видео (например: /NovaAI Video закат на море)\n" +
       "/NovaAI Edit <что изменить> — отредактировать приложенную картинку\n" +
       "/NovaAI <вопрос> — я найду ответ\n" +
-      "/admin — админ-модерация группы (для админов)\n" +
+      "/NovaAI admin — админ-модерация группы (для админов)\n" +
       "/forward_info — узнать ID группы/канала для пересылки\n\n" +
       "Напиши что-нибудь в личку — перешлю твоё сообщение в группу/канал.";
   } else {
