@@ -867,6 +867,243 @@ export default async function handler(req, res) {
       .replace(/"/g, "&quot;");
   }
 
+  // ---------- Администрирование чатов: запрещённые слова, предупреждения, мут/бан ----------
+  // Права: модерацию настраивают только админы группы. Каждый чат независим.
+  // Эскалация: 1–2 предупреждения → мут 3 часа → бан 1 день → бан 7 дней → бан 30 дней → вечный.
+  const MOD_PENALTIES = [
+    { warn: 3, type: "mute", hours: 3, label: "мут на 3 часа" },
+    { warn: 4, type: "ban", days: 1, label: "бан на 1 день" },
+    { warn: 5, type: "ban", days: 7, label: "бан на 7 дней" },
+    { warn: 6, type: "ban", days: 30, label: "бан на 30 дней" },
+    { warn: 7, type: "ban", days: 0, label: "вечный бан" }
+  ];
+
+  function modChatState(st, chatId) {
+    st.mod = st.mod || {};
+    if (!st.mod[chatId]) st.mod[chatId] = { enabled: false, words: [], users: {} };
+    return st.mod[chatId];
+  }
+
+  function modUserState(cs, userId) {
+    cs.users = cs.users || {};
+    if (!cs.users[userId]) cs.users[userId] = { warn: 0 };
+    return cs.users[userId];
+  }
+
+  async function isChatAdmin(chatId, userId) {
+    try {
+      // Сначала проверяем по списку админов чата (Telegram)
+      const r = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/getChatAdministrators", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId })
+      }).catch(function () { return null; });
+      if (!r) return false;
+      const j = await r.json().catch(function () { return null; });
+      if (j && j.ok && j.result) {
+        return j.result.some(function (a) { return a && a.user && String(a.user.id) === String(userId); });
+      }
+      return false;
+    } catch (e) { return false; }
+  }
+
+  async function tgRestrict(chatId, userId, untilUnix) {
+    return fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/restrictChatMember", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        chat_id: chatId,
+        user_id: userId,
+        until_date: untilUnix,
+        permissions: { can_send_messages: false, can_send_media_messages: false, can_send_other_messages: false, can_add_web_page_previews: false }
+      })
+    }).catch(function () { return null; });
+  }
+
+  async function tgBan(chatId, userId, untilUnix) {
+    return fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/banChatMember", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, user_id: userId, until_date: untilUnix })
+    }).catch(function () { return null; });
+  }
+
+  // Проверка, есть ли в тексте запрещённое слово (регистронезависимо)
+  function modFindBadWord(text, words) {
+    const low = (" " + String(text || "").toLowerCase() + " ");
+    for (let i = 0; i < words.length; i++) {
+      const w = String(words[i] || "").trim().toLowerCase();
+      if (!w) continue;
+      if (low.indexOf(w) !== -1) return w;
+    }
+    return null;
+  }
+
+  async function handleAdminCommand(message) {
+    const msgText = message && message.text ? String(message.text) : "";
+    if (msgText.indexOf("/admin") !== 0) return null;
+    const chat = message.chat || {};
+    const from = message.from || {};
+    // Только группы и админы
+    if (chat.type === "private") {
+      await tgSend({ text: "Команда /admin работает только в группах, где я админ." }).catch(function () { return null; });
+      return { ok: true };
+    }
+    const chatId = String(chat.id);
+    if (!(await isChatAdmin(chatId, from.id))) {
+      await tgSend({ text: "⛔ Эта команда только для админов группы." }).catch(function () { return null; });
+      return { ok: true };
+    }
+
+    const st = await stateRead();
+    const cs = modChatState(st, chatId);
+    const parts = msgText.split(/\s+/);
+    const sub = (parts[1] || "").toLowerCase();
+
+    if (sub === "on") {
+      cs.enabled = true;
+      await stateWrite(st);
+      await tgSend({ text: "🛡️ Модерация включена. Бот будет следить за запрещёнными словами." }).catch(function () { return null; });
+      return { ok: true };
+    }
+    if (sub === "off") {
+      cs.enabled = false;
+      await stateWrite(st);
+      await tgSend({ text: "🛡️ Модерация выключена." }).catch(function () { return null; });
+      return { ok: true };
+    }
+    if (sub === "add") {
+      const word = parts.slice(2).join(" ").trim().toLowerCase();
+      if (!word) {
+        await tgSend({ text: "Напиши слово после /admin add: <code>/admin add дурак</code>" }).catch(function () { return null; });
+        return { ok: true };
+      }
+      if (cs.words.indexOf(word) === -1) cs.words.push(word);
+      await stateWrite(st);
+      await tgSend({ text: "➕ Добавил слово: <code>" + escapeHtml(word) + "</code>. Сейчас в списке: " + cs.words.length }).catch(function () { return null; });
+      return { ok: true };
+    }
+    if (sub === "remove") {
+      const word = parts.slice(2).join(" ").trim().toLowerCase();
+      const idx = cs.words.indexOf(word);
+      if (idx === -1) {
+        await tgSend({ text: "Такого слова нет в списке." }).catch(function () { return null; });
+        return { ok: true };
+      }
+      cs.words.splice(idx, 1);
+      await stateWrite(st);
+      await tgSend({ text: "➖ Убрал слово: <code>" + escapeHtml(word) + "</code>. Осталось: " + cs.words.length }).catch(function () { return null; });
+      return { ok: true };
+    }
+    if (sub === "list") {
+      const words = cs.words.length ? cs.words.map(function (w) { return "<code>" + escapeHtml(w) + "</code>"; }).join(", ") : "— пусто —";
+      await tgSend({
+        text: "🛡️ <b>Модерация " + (cs.enabled ? "включена" : "выключена") + "</b>\n\n" +
+          "Запрещённые слова (" + cs.words.length + "):\n" + words +
+          "\n\nЭскалация: 2 предупреждения → мут 3 ч → бан 1 д → бан 7 д → бан 30 д → вечный."
+      }).catch(function () { return null; });
+      return { ok: true };
+    }
+    if (sub === "reset") {
+      cs.words = [];
+      cs.users = {};
+      await stateWrite(st);
+      await tgSend({ text: "🔄 Сбросил список слов и счётчики предупреждений." }).catch(function () { return null; });
+      return { ok: true };
+    }
+    if (sub === "warn" && parts[2]) {
+      const userId = parts[2].replace(/[^0-9-]/g, "");
+      if (userId) {
+        const us = modUserState(cs, userId);
+        us.warn = 0;
+        await stateWrite(st);
+        await tgSend({ text: "🔄 Обнулил предупреждения пользователю " + userId + "." }).catch(function () { return null; });
+        return { ok: true };
+      }
+    }
+
+    // Подсказка
+    await tgSend({
+      text: "🛡️ <b>Админ-модерация</b>\n\n" +
+        "• <code>/admin on</code> — включить\n" +
+        "• <code>/admin off</code> — выключить\n" +
+        "• <code>/admin add слово</code> — добавить слово\n" +
+        "• <code>/admin remove слово</code> — убрать слово\n" +
+        "• <code>/admin list</code> — список слов и статус\n" +
+        "• <code>/admin reset</code> — сбросить всё\n" +
+        "• <code>/admin warn ID</code> — обнулить предупреждения\n\n" +
+        "Эскалация: 1–2 раза предупреждение, 3-й — мут 3 часа, 4-й — бан 1 день, дальше 7/30 дней, потом вечный."
+    }).catch(function () { return null; });
+    return { ok: true };
+  }
+
+  // Проверка модерации обычного сообщения в группе
+  async function runModeration(message) {
+    const chat = message.chat || {};
+    if (chat.type !== "group" && chat.type !== "supergroup") return false;
+    const from = message.from || {};
+    if (!from || !from.id) return false;
+    const chatId = String(chat.id);
+
+    // Админы не модерятся
+    if (await isChatAdmin(chatId, from.id)) return false;
+
+    const st = await stateRead();
+    const cs = modChatState(st, chatId);
+    if (!cs.enabled || !cs.words || !cs.words.length) return false;
+
+    const text = message.text || message.caption || "";
+    const bad = modFindBadWord(text, cs.words);
+    if (!bad) return false;
+
+    const us = modUserState(cs, from.id);
+    us.warn = (us.warn || 0) + 1;
+    const warnCount = us.warn;
+
+    // Наказание по эскалации: warn 1–2 — предупреждение, 3 — мут, 4 — бан 1д, 5 — 7д, 6 — 30д, ≥7 — вечный
+    let penalty = null;
+    for (let i = 0; i < MOD_PENALTIES.length; i++) {
+      if (warnCount >= MOD_PENALTIES[i].warn) penalty = MOD_PENALTIES[i];
+    }
+    const isWarningOnly = warnCount < 3; // 1–2 — только предупреждение, без мута/бана
+
+    const firstName = from.first_name || ("Пользователь " + from.id);
+
+    if (isWarningOnly) {
+      const nextLabel = MOD_PENALTIES[0].label;
+      await tgSend({
+        text: "⚠️ <b>" + escapeHtml(firstName) + "</b>, это предупреждение <b>" + warnCount + "</b> за слово «" + escapeHtml(bad) + "».\n" +
+          (warnCount === 1 ? "Будь внимательнее." : "Следующее нарушение — " + nextLabel + ".")
+      }).catch(function () { return null; });
+    } else if (penalty && penalty.type === "mute") {
+      const until = Math.floor(Date.now() / 1000) + penalty.hours * 3600;
+      await tgRestrict(chatId, from.id, until);
+      await tgSend({
+        text: "🔇 <b>" + escapeHtml(firstName) + "</b>, ты получил " + penalty.label + " за слово «" + escapeHtml(bad) + "» (нарушение №" + warnCount + ")."
+      }).catch(function () { return null; });
+    } else if (penalty && penalty.type === "ban") {
+      const until = penalty.days > 0 ? Math.floor(Date.now() / 1000) + penalty.days * 86400 : 0; // 0 = навсегда
+      await tgBan(chatId, from.id, until);
+      await tgSend({
+        text: "🚫 <b>" + escapeHtml(firstName) + "</b> получает " + penalty.label + " за слово «" + escapeHtml(bad) + "» (нарушение №" + warnCount + ")."
+      }).catch(function () { return null; });
+      // Обнуляем счётчик после вечного бана — чисто чтобы не расти бесконечно
+      if (penalty.days === 0) us.warn = 0;
+    }
+
+    // Пробуем удалить сообщение (если бот админ — сработает; иначе проигнорируем)
+    if (message.message_id) {
+      await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/deleteMessage", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ chat_id: chatId, message_id: message.message_id })
+      }).catch(function () { return null; });
+    }
+
+    await stateWrite(st);
+    return true;
+  }
+
   // ---------- Состояние через GitHub Contents API ----------
   function b64enc(s) {
     const bytes = new TextEncoder().encode(s);
@@ -1080,6 +1317,20 @@ async function sendAudioByName(chatKey, name) {
   // ---------- Маршрутизация ----------
   let text = "";
   if (update.message && update.message.text) {
+    // Админ-команды (только для админов группы)
+    const adminCmd = await handleAdminCommand(update.message);
+    if (adminCmd) {
+      res.status(200).json({ ok: true });
+      return;
+    }
+
+    // Авто-модерация сообщений в группах (до остальных команд)
+    const moderated = await runModeration(update.message);
+    if (moderated) {
+      res.status(200).json({ ok: true });
+      return;
+    }
+
     // Режим музыки — проверяем раньше, чтобы /NovaAI Music не ушёл в Wikipedia
     const music = await handleMusic(update.message);
     if (music) {
@@ -1182,6 +1433,7 @@ async function sendAudioByName(chatKey, name) {
       "🎬 /NovaAI Video <опиши> — сгенерирую видео (например: /NovaAI Video кот идёт по снегу)\n" +
       "✏️ /NovaAI Edit <что изменить> — отредактирую приложенную картинку (нужно фото + текст)\n" +
       "📚 /NovaAI <вопрос> — найду ответ (например: /NovaAI холодная война)\n" +
+      "🛡️ /admin — админ-модерация группы (для админов)\n" +
       "📨 Любое сообщение в личку перешлю в твою группу/канал";
 
   } else if (update.callback_query && update.callback_query.data === "about") {
@@ -1200,6 +1452,7 @@ async function sendAudioByName(chatKey, name) {
       "/NovaAI Video <опиши> — сгенерировать видео (например: /NovaAI Video закат на море)\n" +
       "/NovaAI Edit <что изменить> — отредактировать приложенную картинку\n" +
       "/NovaAI <вопрос> — я найду ответ\n" +
+      "/admin — админ-модерация группы (для админов)\n" +
       "/forward_info — узнать ID группы/канала для пересылки\n\n" +
       "Напиши что-нибудь в личку — перешлю твоё сообщение в группу/канал.";
   } else {
