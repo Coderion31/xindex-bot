@@ -5,6 +5,6 @@
   "description": "XINDEX Bot — Telegram-бот с ссылками на сервисы игр и музыки (Vercel webhook, без зависимостей)",
   "engines": { "node": ">=18" },
   "scripts": {
-    "start": "node api/webhook.js"
+    "start": "vercel dev"
   }
 }
