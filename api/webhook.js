@@ -495,6 +495,24 @@ export default async function handler(req, res) {
   }
 
   // ---------- /NovaAI Pictures <описание> : генерация картинки через Pollinations ----------
+  // Pollinations понимает английские описания и без ключа работает с оговорками.
+  // Чтобы «лес зимой» сгенерировал именно лес — переводим запрос на английский, затем генерируем с ретраями.
+  async function translateRuToEn(text) {
+    try {
+      const r = await fetch(
+        "https://translate.googleapis.com/translate_a/single?client=gtx&sl=ru&tl=en&dt=t&q=" + encodeURIComponent(text),
+        { headers: { "User-Agent": "Mozilla/5.0 XINDEXBot" } }
+      );
+      if (!r.ok) return null;
+      const j = await r.json();
+      if (j && j[0] && j[0][0] && j[0][0][0]) {
+        const tr = String(j[0][0][0]).trim();
+        return tr || null;
+      }
+      return null;
+    } catch (e) { return null; }
+  }
+
   async function handlePictures(message) {
     const msgText = message && message.text ? String(message.text) : "";
     const m = msgText.match(/^\/novaai\s+pictures?(?:\s+([\s\S]+))?$/i);
@@ -504,30 +522,55 @@ export default async function handler(req, res) {
     if (!prompt) {
       await tgSend({
         text: "🎨 <b>NovaAI Pictures</b>\n\n" +
-          "Напиши, что нарисовать, после команды:\n" +
+          "Напиши, что сгенерировать, после команды:\n" +
           "• <code>/NovaAI Pictures лес зимой</code>\n" +
           "• <code>/NovaAI Pictures кот в шляпе</code>\n" +
           "• <code>/NovaAI Pictures космический корабль</code>\n\n" +
-          "Могу нарисовать почти всё — просто опиши словами."
+          "Могу сгенерировать почти всё — просто опиши словами."
       });
       return { ok: true };
     }
 
-    // «Генерирую...» — чтобы человек не думал, что бот завис
     await tgSend({ text: "🎨 Генерирую картинку…" }).catch(function () { return null; });
 
+    // Русский запрос переводим на английский — так генератор понимает точнее
+    let genPrompt = prompt;
+    const en = await translateRuToEn(prompt);
+    if (en) genPrompt = en;
+
     try {
-      // Pollinations: бесплатно, без ключа. nologo убирает водяной знак.
-      const url = "https://image.pollinations.ai/prompt/" + encodeURIComponent(prompt) + "?nologo=true&width=1024&height=1024&seed=" + Math.floor(Math.random() * 100000);
-      // Ждём генерацию и скачиваем картинку
-      const imgResp = await fetch(url, { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" }, redirect: "follow" });
-      if (!imgResp || !imgResp.ok) {
-        await tgSend({ text: "Не смог сгенерировать картинку (" + (imgResp && imgResp.status || "нет ответа") + ").\nПопробуй другую формулировку или чуть позже." }).catch(function () { return null; });
-        return { ok: true };
+      const MAX_TRY = 3;
+      let lastErr = "";
+      let blob = null;
+      for (let attempt = 1; attempt <= MAX_TRY; attempt++) {
+        const url = "https://image.pollinations.ai/prompt/" + encodeURIComponent(genPrompt) +
+          "?nologo=true&width=512&height=512&seed=" + Math.floor(Math.random() * 100000);
+        try {
+          const imgResp = await fetch(url, { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" }, redirect: "follow" });
+          if (!imgResp || !imgResp.ok) {
+            lastErr = "HTTP " + (imgResp && imgResp.status || "нет ответа");
+            if (attempt < MAX_TRY) { await new Promise(r => setTimeout(r, 2500)); }
+            continue;
+          }
+          const b = await imgResp.blob();
+          if (!b || b.size < 1000) {
+            lastErr = "пустая картинка";
+            if (attempt < MAX_TRY) { await new Promise(r => setTimeout(r, 2500)); }
+            continue;
+          }
+          blob = b;
+          break;
+        } catch (e2) {
+          lastErr = String(e2 && e2.message || e2);
+          if (attempt < MAX_TRY) { await new Promise(r => setTimeout(r, 2500)); }
+        }
       }
-      const blob = await imgResp.blob();
-      if (!blob || blob.size === 0) {
-        await tgSend({ text: "Картинка пустая — попробуй ещё раз или измени описание." }).catch(function () { return null; });
+
+      if (!blob) {
+        await tgSend({
+          text: "⚠️ Не получилось сгенерировать картинку (" + lastErr + ").\n" +
+            "Сервис генерации иногда занят — попробуй через минуту или напиши запрос проще."
+        }).catch(function () { return null; });
         return { ok: true };
       }
 
@@ -545,8 +588,10 @@ export default async function handler(req, res) {
         return { ok: true };
       }
       // Не смогли отправить фото — кидаем ссылку
-      const lastErr = (sj && sj.description) || "unknown";
-      await tgSend({ text: "Картинка готова, но Telegram не смог её отправить (" + lastErr + "). Вот ссылка: " + url }).catch(function () { return null; });
+      const sendErr = (sj && sj.description) || "unknown";
+      await tgSend({
+        text: "Картинка готова, но Telegram не смог её отправить (" + sendErr + ").\nВот ссылка: https://image.pollinations.ai/prompt/" + encodeURIComponent(genPrompt) + "?nologo=true&width=512&height=512"
+      }).catch(function () { return null; });
       return { ok: true };
     } catch (e) {
       await tgSend({ text: "Ошибка генерации: " + String(e && e.message || e) }).catch(function () { return null; });
