@@ -36,16 +36,36 @@ var CALC_SUPERSCRIPTS = { "\u2070": "0", "\u00B9": "1", "\u00B2": "2", "\u00B3":
           else if ((ch === "." || ch === ",") && !hasDot && /[0-9]/.test(s[i + 1] || "")) { raw += "."; hasDot = true; i++; }
           else break;
         }
-        // Число сразу перед знаком корня — это степень корня: 3√27 = кубический корень
-        const nextR = s[i];
+        // Число сразу перед знаком корня (или перед надстрочной степенью + корнем) — степень корня: 3√27, ³√27
+        let j = i;
+        let sup = "";
+        while (j < s.length && CALC_SUPERSCRIPTS[s[j]] !== undefined) { sup += CALC_SUPERSCRIPTS[s[j]]; j++; }
+        const nextR = s[j];
         if (nextR && CALC_ROOT_GLYPHS[nextR] !== undefined) {
-          tokens.push({ type: "root", degree: parseFloat(raw), glyph: nextR });
-          i++;
+          const deg = sup ? parseFloat(sup) : parseFloat(raw);
+          tokens.push({ type: "root", degree: deg, glyph: nextR });
+          i = j + 1;
           continue;
         }
+        // Обычное число; надстрочные после — степень
         tokens.push({ type: "num", value: parseFloat(raw), raw: raw });
+        if (sup) i = j - sup.length; // откат, чтобы pushSuperscripts прочитал их как степень
+        else i = j;
         pushSuperscripts();
         continue;
+      }
+      // Надстрочная цифра в начале выражения — степень корня: ³√27
+      if (CALC_SUPERSCRIPTS[c] !== undefined) {
+        let sup = "";
+        let k = i;
+        while (k < s.length && CALC_SUPERSCRIPTS[s[k]] !== undefined) { sup += CALC_SUPERSCRIPTS[s[k]]; k++; }
+        const nextR = s[k];
+        if (nextR && CALC_ROOT_GLYPHS[nextR] !== undefined) {
+          tokens.push({ type: "root", degree: parseFloat(sup), glyph: nextR });
+          i = k + 1;
+          continue;
+        }
+        throw new Error("Надстрочная цифра без числа — используй обычное число: 2² или ³√27");
       }
       if (CALC_ROOT_GLYPHS[c] !== undefined) {
         const degree = CALC_ROOT_GLYPHS[c];
@@ -61,12 +81,13 @@ var CALC_SUPERSCRIPTS = { "\u2070": "0", "\u00B9": "1", "\u00B2": "2", "\u00B3":
         i = j;
         continue;
       }
-      if ("+-*/^%!(),".indexOf(c) !== -1 || CALC_OP_GLYPHS[c] !== undefined) {
+      if ("+-*/^%!(),=?".indexOf(c) !== -1 || CALC_OP_GLYPHS[c] !== undefined) {
         if (c === "*" && s[i + 1] === "*") { tokens.push({ type: "op", value: "^" }); i += 2; continue; }
         const op = CALC_OP_GLYPHS[c] || c;
         if (op === "+" || op === "-" || op === "*" || op === "/" || op === "^" || op === "%" || op === "!") tokens.push({ type: "op", value: op });
         else if (op === "(") tokens.push({ type: "lparen", value: op });
         else if (op === ")") { tokens.push({ type: "rparen", value: op }); i++; pushSuperscripts(); continue; }
+        else if (op === "=" || op === "?") { tokens.push({ type: "eof", value: "" }); i = s.length; continue; }
         else throw new Error("Запятая допустима только внутри числа (например 2,5)");
         i++;
         continue;
@@ -132,9 +153,22 @@ function calcParse(src) {
       next();
       node = { type: "fact", operand: node };
     }
+    // Случай «n √…» через пробел — это умножение: 3 √27 = 3 × √27.
+    // (Слитное «3√27» токенизатор уже понял как кубический корень.)
+    if (node.type === "num" && !(node.steps && node.steps.length)) {
+      const nx = peek();
+      if (nx.type === "id" && (nx.value.toLowerCase() === "sqrt" || nx.value.toLowerCase() === "cbrt" || nx.value.toLowerCase() === "root4")) {
+        const deg = nx.value.toLowerCase() === "sqrt" ? 2 : nx.value.toLowerCase() === "cbrt" ? 3 : 4;
+        next();
+        const operand = parseRootOperand();
+        const right = { type: "fn", name: deg === 2 ? "sqrt" : deg === 3 ? "cbrt" : "rootn", arg: operand, degree: deg, glyph: true };
+        return { type: "binary", op: "*", left: node, right: right };
+      }
+    }
     return node;
   }
-  // Разбор операнда корня: n√ — применяем к следующему атому (число/скобка/id-константа)
+  // Разбор операнда корня: n√ — применяем к следующему атому (число/скобка/id-константа),
+  // с поддержкой знака минус: √-4, ∛-8, √(-4)
   function parseRootOperand() {
     const t = peek();
     if (t.type === "lparen") {
@@ -142,6 +176,11 @@ function calcParse(src) {
       const inner = parseExpr();
       eat("rparen");
       return { type: "group", inner: inner };
+    }
+    if (t.type === "op" && t.value === "-") {
+      next();
+      const operand = parseRootOperand();
+      return { type: "neg", operand: operand };
     }
     if (t.type === "num") {
       next();
@@ -395,18 +434,20 @@ export default async function handler(req, res) {
 
     const helpText =
       "🧮 <b>NovaAI Calculator</b>\n\n" +
-      "Напиши пример как обычный человек — без заумных символов:\n" +
+      "Напиши пример как обычный человек — я решу и объясню шаги:\n" +
       "• <code>/NovaAI Calculator 2+2*2</code>\n" +
-      "• <code>/NovaAI Calculator (8-3)*4^2</code>\n" +
-      "• <code>/NovaAI Calculator 5²+√144</code>\n\n" +
-      "<b>Пиши по-человечески:</b>\n" +
+      "• <code>/NovaAI Calculator 5²+√144</code>\n" +
+      "• <code>/NovaAI Calculator ∛27+√16</code>\n\n" +
+      "<b>Просто и по-человечески:</b>\n" +
       "• Степень — надстрочно: <code>5²</code>, <code>10³</code>, <code>(2+3)²</code> (или через ^: <code>5^2</code>)\n" +
-      "• Корень — просто <code>√144</code>, <code>∛27</code>, <code>∜16</code>, или со степенью: <code>3√27</code>, <code>4√16</code>\n" +
+      "• Квадратный корень — <code>√144</code>\n" +
+      "• Кубический — <code>∛27</code> или слитно <code>3√27</code>, четвёртый — <code>∜16</code> или <code>4√16</code>\n" +
+      "• Можно и надстрочно перед знаком: <code>³√27</code>, <code>⁴√16</code>\n" +
       "• Умножение/деление — <code>×</code> <code>÷</code> или <code>*</code> <code>/</code>, минус <code>−</code> или <code>-</code>\n" +
-      "• Ещё есть: <code>%</code>, <code>!</code> (факториал), скобки, запятые в числах (<code>2,5</code>) и функции <code>sin cos tan ln log abs</code>\n\n" +
+      "• Ещё: <code>%</code>, <code>!</code> (факториал), скобки, запятые (<code>2,5</code>), функции <code>sin cos tan ln log abs</code>\n\n" +
       "Объясню решение по шагам — просто напиши пример.";
 
-    const expr = m[1] ? m[1].trim().replace(/\s+/g, "") : "";
+    const expr = m[1] ? m[1].trim() : "";
     if (!expr) {
       await tgSend({ text: helpText });
       return { ok: true };
@@ -414,10 +455,27 @@ export default async function handler(req, res) {
 
     const result = calcSolve(expr);
     if (!result.ok) {
+      const err = String(result.error || "");
+      let hint = "";
+      if (err.indexOf("Непонятный символ") !== -1) {
+        const ch = (err.match(/«(.)»/) || [])[1] || "?";
+        hint = "Похоже, символ «" + ch + "» я не знаю. Напиши проще: степени через ^ (5^2), корень через √ (√144) или звёздочку * для умножения.";
+      } else if (err.indexOf("Квадратный корень из отрицательного") !== -1) {
+        hint = "Квадратный корень из отрицательного числа не считается. Если нужен кубический — напиши ∛ или 3 перед √: ∛-8 = -2.";
+      } else if (err.indexOf("Деление на ноль") !== -1) {
+        hint = "На ноль делить нельзя. Проверь пример.";
+      } else if (err.indexOf("После знака корня") !== -1) {
+        hint = "После √ напиши число или возьми в скобки: √144 или √(2+2).";
+      } else if (err.indexOf("Ожидалось") !== -1 || err.indexOf("не закончено") !== -1) {
+        hint = "Похоже, в примере не хватает скобки или числа.";
+      } else if (err.indexOf("Неизвестное имя") !== -1) {
+        hint = "Я понимаю числа и знаки + - * / ( ) ^ √; буквенные функции — только sin cos tan ln log abs. Пример: /NovaAI Calculator 2+2*2";
+      }
       await tgSend({
         text: "⚠️ Не смог решить: <code>" + escapeHtml(expr) + "</code>\n\n" +
-          "<b>Причина:</b> " + escapeHtml(result.error) +
-          "\n\nПроверь пример или напиши /NovaAI Calculator — покажу, что я умею."
+          "<b>Почему:</b> " + escapeHtml(err) +
+          (hint ? "\n\n💡 " + hint : "") +
+          "\n\nНапиши /NovaAI Calculator — покажу, как писать примеры."
       });
       return { ok: true };
     }
