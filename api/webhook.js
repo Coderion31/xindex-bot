@@ -494,6 +494,66 @@ export default async function handler(req, res) {
     return { ok: true };
   }
 
+  // ---------- /NovaAI Pictures <описание> : генерация картинки через Pollinations ----------
+  async function handlePictures(message) {
+    const msgText = message && message.text ? String(message.text) : "";
+    const m = msgText.match(/^\/novaai\s+pictures?(?:\s+([\s\S]+))?$/i);
+    if (!m) return null;
+
+    const prompt = m[1] ? m[1].trim() : "";
+    if (!prompt) {
+      await tgSend({
+        text: "🎨 <b>NovaAI Pictures</b>\n\n" +
+          "Напиши, что нарисовать, после команды:\n" +
+          "• <code>/NovaAI Pictures лес зимой</code>\n" +
+          "• <code>/NovaAI Pictures кот в шляпе</code>\n" +
+          "• <code>/NovaAI Pictures космический корабль</code>\n\n" +
+          "Могу нарисовать почти всё — просто опиши словами."
+      });
+      return { ok: true };
+    }
+
+    // «Генерирую...» — чтобы человек не думал, что бот завис
+    await tgSend({ text: "🎨 Генерирую картинку…" }).catch(function () { return null; });
+
+    try {
+      // Pollinations: бесплатно, без ключа. nologo убирает водяной знак.
+      const url = "https://image.pollinations.ai/prompt/" + encodeURIComponent(prompt) + "?nologo=true&width=1024&height=1024&seed=" + Math.floor(Math.random() * 100000);
+      // Ждём генерацию и скачиваем картинку
+      const imgResp = await fetch(url, { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" }, redirect: "follow" });
+      if (!imgResp || !imgResp.ok) {
+        await tgSend({ text: "Не смог сгенерировать картинку (" + (imgResp && imgResp.status || "нет ответа") + ").\nПопробуй другую формулировку или чуть позже." }).catch(function () { return null; });
+        return { ok: true };
+      }
+      const blob = await imgResp.blob();
+      if (!blob || blob.size === 0) {
+        await tgSend({ text: "Картинка пустая — попробуй ещё раз или измени описание." }).catch(function () { return null; });
+        return { ok: true };
+      }
+
+      // Отправляем фото в Telegram как файл (надёжнее, чем по URL)
+      const fd = new FormData();
+      fd.append("chat_id", String(chatId));
+      fd.append("caption", "🎨 " + prompt);
+      fd.append("photo", blob, "image.jpg");
+      const sendR = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendPhoto", {
+        method: "POST",
+        body: fd
+      }).catch(function () { return null; });
+      const sj = sendR ? await sendR.json().catch(function () { return null; }) : null;
+      if (sj && sj.ok) {
+        return { ok: true };
+      }
+      // Не смогли отправить фото — кидаем ссылку
+      const lastErr = (sj && sj.description) || "unknown";
+      await tgSend({ text: "Картинка готова, но Telegram не смог её отправить (" + lastErr + "). Вот ссылка: " + url }).catch(function () { return null; });
+      return { ok: true };
+    } catch (e) {
+      await tgSend({ text: "Ошибка генерации: " + String(e && e.message || e) }).catch(function () { return null; });
+      return { ok: true };
+    }
+  }
+
   // ---------- /NovaAI <запрос> : поиск по Википедии ----------
   async function handleNova(text) {
     const m = text.match(/^\/novaai(?:\s+([\s\S]+))?$/i);
@@ -801,6 +861,12 @@ async function sendAudioByName(chatKey, name) {
       return;
     }
 
+    const pictures = await handlePictures(update.message);
+    if (pictures) {
+      res.status(200).json({ ok: true });
+      return;
+    }
+
     const nova = await handleNova(update.message.text);
     if (nova) {
       res.status(200).json({ ok: true });
@@ -868,6 +934,7 @@ async function sendAudioByName(chatKey, name) {
       "Что я умею:\n" +
       "🎵 /NovaAI Music — пришлю музыку файлом (напиши название после команды или отдельным сообщением)\n" +
       "🧮 /NovaAI Calculator <пример> — решу пример и объясню решение по шагам (например: /NovaAI Calculator 2+2*2)\n" +
+      "🎨 /NovaAI Pictures <опиши> — нарисую картинку (например: /NovaAI Pictures лес зимой)\n" +
       "📚 /NovaAI <вопрос> — найду ответ (например: /NovaAI холодная война)\n" +
       "📨 Любое сообщение в личку перешлю в твою группу/канал";
 
@@ -883,6 +950,7 @@ async function sendAudioByName(chatKey, name) {
       "Команды:\n" +
       "/start — приветствие и наши сервисы\n" +
       "/NovaAI Calculator <пример> — решить пример с объяснением (например: /NovaAI Calculator (8-3)*4^2)\n" +
+      "/NovaAI Pictures <опиши> — нарисовать картинку (например: /NovaAI Pictures кот в шляпе)\n" +
       "/NovaAI <вопрос> — я найду ответ\n" +
       "/forward_info — узнать ID группы/канала для пересылки\n\n" +
       "Напиши что-нибудь в личку — перешлю твоё сообщение в группу/канал.";
