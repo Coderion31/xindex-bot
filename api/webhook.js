@@ -2,49 +2,80 @@
 // /NovaAI Calculator: безопасный калькулятор с пошаговым решением
 // Собственный парсер без eval — ничего не выполняется кроме арифметики.
 // ============================================================
-function calcTokenize(src) {
-  const tokens = [];
-  const s = String(src);
-  let i = 0;
-  while (i < s.length) {
-    const c = s[i];
-    if (/\s/.test(c)) { i++; continue; }
-    if (/[0-9.]/.test(c)) {
-      if (c === "." && !/[0-9]/.test(s[i + 1] || "")) throw new Error("Точка должна быть частью числа");
-      let raw = "";
-      let hasDot = false;
-      while (i < s.length) {
-        const ch = s[i];
-        if (/[0-9]/.test(ch)) { raw += ch; i++; }
-        else if ((ch === "." || ch === ",") && !hasDot && /[0-9]/.test(s[i + 1] || "")) { raw += "."; hasDot = true; i++; }
-        else break;
+var CALC_SUPERSCRIPTS = { "\u2070": "0", "\u00B9": "1", "\u00B2": "2", "\u00B3": "3", "\u2074": "4", "\u2075": "5", "\u2076": "6", "\u2077": "7", "\u2078": "8", "\u2079": "9" };
+  var CALC_ROOT_GLYPHS = { "\u221A": 2, "\u221B": 3, "\u221C": 4 };
+  var CALC_OP_GLYPHS = { "\u00D7": "*", "\u00F7": "/", "\u2212": "-" };
+
+  function calcTokenize(src) {
+    const tokens = [];
+    const s = String(src);
+    let i = 0;
+
+    function pushSuperscripts() {
+      // Надстрочная степень сразу после числа/скобки: 5², (2+3)², 10⁻²
+      while (i < s.length && (CALC_SUPERSCRIPTS[s[i]] !== undefined || s[i] === "\u207B")) {
+        tokens.push({ type: "op", value: "^" });
+        if (s[i] === "\u207B") { tokens.push({ type: "op", value: "-" }); i++; }
+        let p = "";
+        while (i < s.length && CALC_SUPERSCRIPTS[s[i]] !== undefined) { p += CALC_SUPERSCRIPTS[s[i]]; i++; }
+        if (!p) throw new Error("Неправильная надстрочная степень");
+        tokens.push({ type: "num", value: parseFloat(p), raw: p });
       }
-      tokens.push({ type: "num", value: parseFloat(raw), raw: raw });
-      continue;
     }
-    if (c === "√") { tokens.push({ type: "id", value: "sqrt" }); i++; continue; }
-    if (c === "π" || c === "П") { tokens.push({ type: "id", value: "pi" }); i++; continue; }
-    if (/[a-zA-Zа-яА-Я_]/.test(c)) {
-      let j = i;
-      while (j < s.length && /[a-zA-Zа-яА-Я_0-9]/.test(s[j])) j++;
-      tokens.push({ type: "id", value: s.slice(i, j) });
-      i = j;
-      continue;
+
+    while (i < s.length) {
+      const c = s[i];
+      if (/\s/.test(c)) { i++; continue; }
+      if (/[0-9.]/.test(c)) {
+        if (c === "." && !/[0-9]/.test(s[i + 1] || "")) throw new Error("Точка должна быть частью числа");
+        let raw = "";
+        let hasDot = false;
+        while (i < s.length) {
+          const ch = s[i];
+          if (/[0-9]/.test(ch)) { raw += ch; i++; }
+          else if ((ch === "." || ch === ",") && !hasDot && /[0-9]/.test(s[i + 1] || "")) { raw += "."; hasDot = true; i++; }
+          else break;
+        }
+        // Число сразу перед знаком корня — это степень корня: 3√27 = кубический корень
+        const nextR = s[i];
+        if (nextR && CALC_ROOT_GLYPHS[nextR] !== undefined) {
+          tokens.push({ type: "root", degree: parseFloat(raw), glyph: nextR });
+          i++;
+          continue;
+        }
+        tokens.push({ type: "num", value: parseFloat(raw), raw: raw });
+        pushSuperscripts();
+        continue;
+      }
+      if (CALC_ROOT_GLYPHS[c] !== undefined) {
+        const degree = CALC_ROOT_GLYPHS[c];
+        tokens.push({ type: "id", value: degree === 2 ? "sqrt" : degree === 3 ? "cbrt" : "root4" });
+        i++;
+        continue;
+      }
+      if (c === "π" || c === "П") { tokens.push({ type: "id", value: "pi" }); i++; continue; }
+      if (/[a-zA-Zа-яА-Я_]/.test(c)) {
+        let j = i;
+        while (j < s.length && /[a-zA-Zа-яА-Я_0-9]/.test(s[j])) j++;
+        tokens.push({ type: "id", value: s.slice(i, j) });
+        i = j;
+        continue;
+      }
+      if ("+-*/^%!(),".indexOf(c) !== -1 || CALC_OP_GLYPHS[c] !== undefined) {
+        if (c === "*" && s[i + 1] === "*") { tokens.push({ type: "op", value: "^" }); i += 2; continue; }
+        const op = CALC_OP_GLYPHS[c] || c;
+        if (op === "+" || op === "-" || op === "*" || op === "/" || op === "^" || op === "%" || op === "!") tokens.push({ type: "op", value: op });
+        else if (op === "(") tokens.push({ type: "lparen", value: op });
+        else if (op === ")") { tokens.push({ type: "rparen", value: op }); i++; pushSuperscripts(); continue; }
+        else throw new Error("Запятая допустима только внутри числа (например 2,5)");
+        i++;
+        continue;
+      }
+      throw new Error("Непонятный символ: «" + c + "»");
     }
-    if ("+-*/^%!(),".indexOf(c) !== -1) {
-      if (c === "*" && s[i + 1] === "*") { tokens.push({ type: "op", value: "^" }); i += 2; continue; }
-      if (c === "+" || c === "-" || c === "*" || c === "/" || c === "^" || c === "%" || c === "!") tokens.push({ type: "op", value: c });
-      else if (c === "(") tokens.push({ type: "lparen", value: c });
-      else if (c === ")") tokens.push({ type: "rparen", value: c });
-      else throw new Error("Запятая допустима только внутри числа (например 2,5)");
-      i++;
-      continue;
-    }
-    throw new Error("Непонятный символ: «" + c + "»");
+    tokens.push({ type: "eof", value: "" });
+    return tokens;
   }
-  tokens.push({ type: "eof", value: "" });
-  return tokens;
-}
 
 function calcParse(src) {
   const tokens = calcTokenize(src);
@@ -103,21 +134,54 @@ function calcParse(src) {
     }
     return node;
   }
+  // Разбор операнда корня: n√ — применяем к следующему атому (число/скобка/id-константа)
+  function parseRootOperand() {
+    const t = peek();
+    if (t.type === "lparen") {
+      next();
+      const inner = parseExpr();
+      eat("rparen");
+      return { type: "group", inner: inner };
+    }
+    if (t.type === "num") {
+      next();
+      return { type: "num", value: t.value, raw: t.raw };
+    }
+    if (t.type === "id" && (t.value.toLowerCase() === "pi" || t.value.toLowerCase() === "e")) {
+      next();
+      return { type: "num", value: t.value.toLowerCase() === "pi" ? Math.PI : Math.E, raw: t.value.toLowerCase() === "pi" ? "π" : "e" };
+    }
+    throw new Error("После знака корня нужно число, скобку или константу (например √144 или √(2+2))");
+  }
   function parseAtom() {
     const t = next();
     if (t.type === "num") return { type: "num", value: t.value, raw: t.raw };
+    if (t.type === "root") {
+      const operand = parseRootOperand();
+      const deg = t.degree;
+      return { type: "fn", name: deg === 2 ? "sqrt" : deg === 3 ? "cbrt" : "rootn", arg: operand, degree: deg, glyph: true };
+    }
     if (t.type === "id") {
       const name = t.value.toLowerCase();
       if (name === "pi") return { type: "num", value: Math.PI, raw: "π" };
       if (name === "e") return { type: "num", value: Math.E, raw: "e" };
-      const fns = { sqrt: "sqrt", sin: "sin", cos: "cos", tan: "tan", tg: "tan", ln: "ln", log: "log", lg: "log", abs: "abs", round: "round", floor: "floor", ceil: "ceil" };
+      const fns = { sqrt: "sqrt", cbrt: "cbrt", root4: "rootn", sin: "sin", cos: "cos", tan: "tan", tg: "tan", ln: "ln", log: "log", lg: "log", abs: "abs", round: "round", floor: "floor", ceil: "ceil" };
       if (fns[name]) {
-        eat("lparen");
-        const arg = parseExpr();
-        eat("rparen");
-        return { type: "fn", name: fns[name], arg: arg };
+        if (peek().type === "lparen") {
+          eat("lparen");
+          const arg = parseExpr();
+          eat("rparen");
+          const deg = name === "root4" ? 4 : undefined;
+          return { type: "fn", name: fns[name], arg: arg, degree: deg, glyph: name === "sqrt" || name === "cbrt" || name === "root4" };
+        }
+        // √ без скобок — применяем к следующему атому
+        if (name === "sqrt" || name === "cbrt" || name === "root4" || name === "rootn") {
+          const operand = parseRootOperand();
+          return { type: "fn", name: fns[name], arg: operand, degree: name === "rootn" || name === "root4" ? 4 : undefined, glyph: true };
+        }
+        throw new Error("Функция " + t.value + " требует скобки: " + t.value + "(…)");
       }
-      throw new Error("Неизвестное имя: «" + t.value + "» (доступны: pi, e, sqrt, sin, cos, tan, ln, log, abs, round, floor, ceil)");
+      throw new Error("Неизвестное имя: «" + t.value + "» (доступны: pi, e, sqrt, cbrt, sin, cos, tan, ln, log, abs, round, floor, ceil)");
     }
     if (t.type === "lparen") {
       const inner = parseExpr();
@@ -168,6 +232,13 @@ function calcEval(node) {
     if (name === "sqrt") {
       if (x < 0) throw new Error("Квадратный корень из отрицательного числа не существует");
       v = Math.sqrt(x);
+    } else if (name === "cbrt") {
+      v = Math.cbrt(x);
+    } else if (name === "rootn") {
+      const deg = node.degree || 4;
+      if (!Number.isInteger(deg) || deg < 2) throw new Error("Степень корня должна быть целым числом ≥ 2");
+      if (x < 0 && deg % 2 === 0) throw new Error("Корень чётной степени из отрицательного числа не существует");
+      v = x < 0 ? -Math.pow(-x, 1 / deg) : Math.pow(x, 1 / deg);
     } else if (name === "sin") v = Math.sin(x * Math.PI / 180);
     else if (name === "cos") v = Math.cos(x * Math.PI / 180);
     else if (name === "tan") v = Math.tan(x * Math.PI / 180);
@@ -178,7 +249,11 @@ function calcEval(node) {
     else if (name === "floor") v = Math.floor(x);
     else if (name === "ceil") v = Math.ceil(x);
     const sub = calcOperandStr(arg);
-    return { v: v, expr: name + "(" + sub + ")", steps: arg.steps.concat(name + "(" + sub + ") = " + calcFmtNum(v)) };
+    const displayName = node.glyph
+      ? (name === "sqrt" ? "√" : name === "cbrt" ? "∛" : name === "rootn" ? ((node.degree || 4) + "√") : name)
+      : name;
+    const display = displayName + "(" + sub + ")";
+    return { v: v, expr: display, steps: arg.steps.concat(display + " = " + calcFmtNum(v)) };
   }
   if (node.type === "binary") {
     const l = calcEval(node.left);
@@ -320,12 +395,16 @@ export default async function handler(req, res) {
 
     const helpText =
       "🧮 <b>NovaAI Calculator</b>\n\n" +
-      "Напиши пример после команды, например:\n" +
+      "Напиши пример как обычный человек — без заумных символов:\n" +
       "• <code>/NovaAI Calculator 2+2*2</code>\n" +
       "• <code>/NovaAI Calculator (8-3)*4^2</code>\n" +
-      "• <code>/NovaAI Calculator sqrt(144)+3!</code>\n\n" +
-      "Поддерживается: <code>+ - * / % ^ !</code>, скобки, запятые в числах (2,5), константы <code>pi</code> и <code>e</code>, функции <code>sqrt sin cos tan ln log abs round floor ceil</code>.\n" +
-      "Могу объяснить решение по шагам — просто напиши пример.";
+      "• <code>/NovaAI Calculator 5²+√144</code>\n\n" +
+      "<b>Пиши по-человечески:</b>\n" +
+      "• Степень — надстрочно: <code>5²</code>, <code>10³</code>, <code>(2+3)²</code> (или через ^: <code>5^2</code>)\n" +
+      "• Корень — просто <code>√144</code>, <code>∛27</code>, <code>∜16</code>, или со степенью: <code>3√27</code>, <code>4√16</code>\n" +
+      "• Умножение/деление — <code>×</code> <code>÷</code> или <code>*</code> <code>/</code>, минус <code>−</code> или <code>-</code>\n" +
+      "• Ещё есть: <code>%</code>, <code>!</code> (факториал), скобки, запятые в числах (<code>2,5</code>) и функции <code>sin cos tan ln log abs</code>\n\n" +
+      "Объясню решение по шагам — просто напиши пример.";
 
     const expr = m[1] ? m[1].trim().replace(/\s+/g, "") : "";
     if (!expr) {
