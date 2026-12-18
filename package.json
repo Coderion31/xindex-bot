@@ -2,9 +2,14 @@
   "name": "xindex-bot",
   "version": "1.0.0",
   "private": true,
-  "description": "XINDEX Bot — Telegram-бот с ссылками на сервисы игр и музыки (Vercel webhook, без зависимостей)",
-  "engines": { "node": ">=18" },
+  "description": "XINDEX Bot — поиск и отправка аудио из Telegram, команды NovaAI и модерация",
+  "engines": {
+    "node": ">=22"
+  },
   "scripts": {
     "start": "vercel dev"
+  },
+  "dependencies": {
+    "@vercel/functions": "4.0.5"
   }
 }
