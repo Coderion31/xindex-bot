@@ -328,6 +328,9 @@ function calcSolve(input) {
   }
 }
 
+// Короткий кеш результатов поиска в открытых каналах в пределах одного экземпляра бота.
+const musicSearchCache = new Map();
+
 export default async function handler(req, res) {
   const TELEGRAM_TOKEN = process.env.TELEGRAM_TOKEN || "";
   const GAMES_URL = process.env.GAMES_URL;
@@ -757,7 +760,7 @@ export default async function handler(req, res) {
     return (
       "👋 <b>Привет! Я NovaAI Bot</b> — твой универсальный помощник в Telegram!\n\n" +
       "Что я умею:\n" +
-      "🎵 <code>/NovaAI Music</code> — пришлю музыку файлом (название после команды или отдельным сообщением)\n" +
+      "🎵 <code>/NovaAI Music</code> — поиск треков в Telegram по названию или исполнителю\n" +
       "🧮 <code>/NovaAI Calculator</code> <i>пример</i> — решу пример с объяснением по шагам (например: /NovaAI Calculator 2+2*2)\n" +
       "🎨 <code>/NovaAI Pictures</code> <i>опиши</i> — сгенерирую картинку (например: /NovaAI Pictures лес зимой)\n" +
       "🎬 <code>/NovaAI Video</code> <i>опиши</i> — сгенерирую видео (например: /NovaAI Video закат на море)\n" +
@@ -1301,7 +1304,7 @@ export default async function handler(req, res) {
   const MUSIC_HEADERS = { "User-Agent": "XINDEXBot/1.0 (https://github.com/Coderion31/xindex-bot)" };
 
   async function handleMusic(message) {
-    const command = message.text.match(/^\/novaai\s+music(?:\s+([\s\S]+))?$/i);
+    const command = message.text.trim().match(/^\/novaai\s+music(?:\s+([\s\S]+))?$/i);
     const reply = message.reply_to_message;
     const addressed = String(reply?.from?.id) === TELEGRAM_TOKEN.split(":")[0] &&
       (reply.text === MUSIC_PROMPT || reply.text === "Название музыки?");
@@ -1340,14 +1343,187 @@ export default async function handler(req, res) {
     return query.full === title ? 2 : 0;
   }
 
+  // Публичный поиск Telegram возвращает также видео, текст и ссылки.
+  // Используем только карточки аудио с номером сообщения в исходном канале.
+  const MUSIC_CHANNELS = [
+    "Yenglish", "linguahost", "English_Eskandari", "english_songs_7",
+    "ingliztilitv", "miandandy", "miyagi_and", "Ripsime_Ripsigal_Dance_Raqslar"
+  ];
+
+  function trackText(value) {
+    const entities = { amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " " };
+    return value.replace(/<[^>]*>/g, "").replace(/&(#x[\da-f]+|#\d+|amp|lt|gt|quot|apos|nbsp);/gi, (_, code) => {
+      if (!code.startsWith("#")) return entities[code.toLowerCase()];
+      const point = /^#x/i.test(code) ? parseInt(code.slice(2), 16) : Number(code.slice(1));
+      return point <= 0x10ffff ? String.fromCodePoint(point) : "";
+    }).replace(/(?:https?:\/\/t\.me\/|@)\w+/gi, " ")
+      .replace(/^[\s|•-]+|[\s|•-]+$/g, "").replace(/\s+/g, " ");
+  }
+
+  function telegramTracks(html, channel, query) {
+    const results = [];
+    for (const card of html.split('class="tgme_widget_message_document_wrap"').slice(1)) {
+      const end = card.indexOf("</a>");
+      if (end < 0 || end > 6000) continue;
+      const document = card.slice(0, end);
+      const post = document.match(/^\s+href="https:\/\/t\.me\/(\w{4,32})\/([1-9]\d{0,9})(?:\?single)?"/);
+      if (!post || post[1].toLowerCase() !== channel.toLowerCase()) continue;
+      if (!/class="tgme_widget_message_document_icon [^"]*\baudio\b[^"]*"/.test(document)) continue;
+      const titleField = document.match(/class="tgme_widget_message_document_title[^"]*"[^>]*>([\s\S]*?)<\/div>/);
+      const artistField = document.match(/class="tgme_widget_message_document_extra[^"]*"[^>]*>([\s\S]*?)<\/div>/);
+      let title = trackText(titleField?.[1] || "").replace(AUDIO_EXTENSION, "").trim();
+      let artist = trackText(artistField?.[1] || "");
+      if (/^(?:<unknown>|unknown artist|неизвестный исполнитель)$/i.test(artist)) artist = "";
+      if (!title || /^(audio|аудио)$/i.test(title)) continue;
+      // В некоторых каналах исполнитель и название записаны в одном поле.
+      const [left, right] = title.split(/\s+[-–—]\s+(.+)/s);
+      if (right && (!artist || musicKey(left) === musicKey(artist) || musicKey(right) === musicKey(artist))) {
+        const reversed = query.title === musicKey(left) || (artist && musicKey(right) === musicKey(artist));
+        artist = reversed ? right : left;
+        title = reversed ? left : right;
+      }
+      const messageId = Number(post[2]);
+      results.push({ title, artist, channel, messageId, page: "https://t.me/" + channel + "/" + messageId });
+    }
+    return results;
+  }
+
+  async function searchTelegramChannel(channel, term, query) {
+    const url = "https://t.me/s/" + channel + "?q=" + encodeURIComponent(term);
+    const key = url + "\n" + query.full;
+    const cached = musicSearchCache.get(key);
+    if (cached?.expires > Date.now()) return cached.tracks;
+
+    const response = await fetch(url, {
+      redirect: "error", headers: MUSIC_HEADERS, signal: AbortSignal.timeout(12000)
+    });
+    if (!response.ok) throw new Error("Telegram search HTTP " + response.status);
+    const html = await response.text();
+    if (!html.includes("tgme_channel_info")) throw new Error("Channel preview unavailable");
+    const tracks = telegramTracks(html, channel, query);
+    if (musicSearchCache.size >= 128) musicSearchCache.delete(musicSearchCache.keys().next().value);
+    musicSearchCache.set(key, { tracks, expires: Date.now() + 60000 });
+    return tracks;
+  }
+
+  function telegramScore(query, track) {
+    const exact = trackMatch(query, track);
+    if (exact) return exact;
+    // Неполные совпадения доступны только для явного выбора.
+    const title = musicKey(track.title);
+    const artist = musicKey(track.artist);
+    if (!title) return 0;
+    const words = new Set((artist + " " + title).split(" "));
+    if (query.artist && !query.artist.split(" ").every(word => artist.split(" ").includes(word))) return 0;
+    return query.full.split(" ").every(word => words.has(word)) ? 1 : 0;
+  }
+
+  async function telegramMusicRequest(method, params) {
+    const response = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/" + method, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params),
+      signal: AbortSignal.timeout(7000)
+    });
+    return response.json();
+  }
+
+  async function copyTelegramTrack(tracks, thread) {
+    for (const track of tracks.slice(0, 3)) {
+      const result = await telegramMusicRequest("copyMessage", {
+        chat_id: chatId, message_thread_id: thread, from_chat_id: "@" + track.channel,
+        message_id: track.messageId, caption: "🎵 @" + track.channel
+      }).catch(() => null);
+      if (result?.ok) return true;
+      if (![400, 403].includes(result?.error_code)) break;
+    }
+    return false;
+  }
+
+  async function sendTrackLink(track, thread) {
+    const label = [track.artist, track.title].filter(Boolean).join(" — ");
+    await tgSend({
+      text: "Нашёл «" + escapeHtml(label.slice(0, 200)) + "». Не удалось прислать файл. Можно открыть аудио в канале.",
+      message_thread_id: thread,
+      reply_markup: { inline_keyboard: [[{ text: "▶️ Открыть трек в Telegram", url: track.page }]] }
+    });
+  }
+
+  async function handleTrackChoice(callback) {
+    const message = callback.message;
+    const rows = message?.reply_markup?.inline_keyboard || [];
+    const button = rows.flat().find(item => item.callback_data === callback.data);
+    const match = callback.data.match(/^track:(\w{4,32}):([1-9]\d{0,9})$/);
+    // Telegram допускает произвольные callback_data от клиента. Доверяем только кнопкам бота.
+    const valid = match && button && String(message?.from?.id) === TELEGRAM_TOKEN.split(":")[0];
+    await telegramMusicRequest("answerCallbackQuery", {
+      callback_query_id: callback.id, text: valid ? undefined : "Повтори поиск трека."
+    }).catch(() => null);
+    if (!valid) return;
+    const [, channel, id] = match;
+    const track = {
+      channel, messageId: Number(id), title: button.text, page: "https://t.me/" + channel + "/" + id
+    };
+    const thread = message.is_topic_message ? message.message_thread_id : undefined;
+    if (!await copyTelegramTrack([track], thread)) await sendTrackLink(track, thread);
+  }
+
+  async function searchTelegramMusic(query, term, channel, thread) {
+    const configured = (process.env.MUSIC_TELEGRAM_CHANNELS || "").split(/[\s,]+/)
+      .map(value => value.replace(/^@/, "")).filter(value => /^[a-zA-Z][\w]{3,31}$/.test(value));
+    const channels = channel ? [channel] : [...new Set([...configured, ...MUSIC_CHANNELS])].slice(0, 16);
+    const pages = await Promise.allSettled(channels.map(source => searchTelegramChannel(source, term, query)));
+    const tracks = pages.flatMap(page => page.status === "fulfilled" ? page.value : [])
+      .map(track => ({ ...track, score: telegramScore(query, track) }))
+      .filter(track => track.score > 0)
+      .sort((a, b) => b.score - a.score || Number(!!b.artist) - Number(!!a.artist));
+
+    if (!tracks.length) {
+      if (!channel) return { unavailable: pages.every(page => page.status === "rejected") };
+      const error = pages[0].status === "rejected";
+      await tgSend({
+        message_thread_id: thread,
+        text: error ? "Не удалось открыть публичную ленту @" + channel + "." :
+          "В открытой ленте @" + channel + " такого аудио не нашёл. Попробуй другое название."
+      });
+      return { handled: true };
+    }
+
+    const exact = tracks.filter(track => track.score >= 2);
+    const knownArtists = new Set(exact.filter(track => track.artist).map(track => musicKey(track.artist)));
+    if (exact.length && knownArtists.size <= 1) {
+      if (await copyTelegramTrack(exact, thread)) return { handled: true };
+      if (!channel) return { original: exact[0] };
+      await sendTrackLink(exact[0], thread);
+      return { handled: true };
+    }
+    const choices = new Map();
+    for (const track of exact.length ? exact : tracks) {
+      const label = [track.artist, track.title].filter(Boolean).join(" — ");
+      const key = musicKey(label);
+      if (!choices.has(key)) {
+        choices.set(key, [{ text: label.slice(0, 80), callback_data: "track:" + track.channel + ":" + track.messageId }]);
+      }
+      if (choices.size === 5) break;
+    }
+    await tgSend({
+      text: exact.length ? "Уточни, какой трек прислать." : "Нашёл похожие записи в Telegram. Выбери нужную.",
+      message_thread_id: thread,
+      reply_markup: { inline_keyboard: [...choices.values()] }
+    });
+    return { handled: true };
+  }
+
   async function musicFetch(url) {
     const response = await fetch(url, { headers: MUSIC_HEADERS, signal: AbortSignal.timeout(7000) });
     if (!response.ok) throw new Error("Music source HTTP " + response.status);
     return response.json();
   }
 
-  async function sendAudioByName(message, name) {
-    const [artist, title] = name.split(/\s+[-–—]\s+(.+)/s);
+  async function sendAudioByName(message, input) {
+    const source = input.match(/^@([a-zA-Z]\w{3,31})(?:\s+|$)/);
+    const name = input.slice(source?.[0].length || 0).trim();
+    const [artist, title] = name.split(/(?:\s+-\s+|\s*[–—]\s*)(.+)/s);
     const query = {
       title: musicKey(title || name),
       artist: title ? musicKey(artist) : "",
@@ -1356,12 +1532,15 @@ export default async function handler(req, res) {
     };
     const thread = message.is_topic_message ? message.message_thread_id : undefined;
     const say = (text) => tgSend({ text, message_thread_id: thread });
-    if (!query.title || name.length > 200) {
+    if (!query.title || name.length > 200 || (input.startsWith("@") && !source)) {
       await say("Укажи название трека и, если знаешь, исполнителя. До 200 символов.");
       return;
     }
 
     await say("🔎 Ищу: " + escapeHtml(name)).catch(() => null);
+    const telegram = await searchTelegramMusic(query, title || name, source?.[1], thread);
+    if (telegram.handled) return;
+
     const results = await Promise.allSettled([
       audiusFind(name, title, query),
       archiveFind(name, title, query),
@@ -1369,12 +1548,14 @@ export default async function handler(req, res) {
     ]);
     const matches = results.flatMap(result => result.status === "fulfilled" ? result.value : [])
       .map(track => ({ ...track, score: trackMatch(query, track) }))
-      .filter(track => track.score > 0)
+      .filter(track => track.score > 0 && (!telegram.original?.artist ||
+        musicKey(track.artist) === musicKey(telegram.original.artist)))
       .sort((a, b) => b.score - a.score ||
         Number(PLAYER_EXTENSION.test(b.filename)) - Number(PLAYER_EXTENSION.test(a.filename)));
 
     if (!matches.length) {
-      const unavailable = results.some(result => result.status === "rejected");
+      if (telegram.original) return sendTrackLink(telegram.original, thread);
+      const unavailable = telegram.unavailable || results.some(result => result.status === "rejected");
       await say((unavailable ? "Часть каталогов сейчас недоступна. " : "") +
         "Точного совпадения с доступным аудиофайлом не нашёл. Попробуй «/NovaAI Music Исполнитель — название».");
       return;
@@ -1397,6 +1578,7 @@ export default async function handler(req, res) {
       const sent = await uploadTrack(track, thread).catch(() => false);
       if (sent) return;
     }
+    if (telegram.original) return sendTrackLink(telegram.original, thread);
     await say("Нашёл точное совпадение, но загрузить файл в Telegram не получилось. " +
       '<a href="' + escapeHtml(best[0].page) + '">Открыть трек в каталоге</a>.');
   }
@@ -1551,6 +1733,10 @@ export default async function handler(req, res) {
 
   // ---------- Маршрутизация ----------
   let text = "";
+  if (update.callback_query?.data?.startsWith("track:")) {
+    await handleTrackChoice(update.callback_query);
+    return res.status(200).json({ ok: true });
+  }
   if (update.message?.caption) {
     if (await runModeration(update.message) || await handleEdit(update.message)) {
       return res.status(200).json({ ok: true });
@@ -1685,6 +1871,7 @@ export default async function handler(req, res) {
       "Привет! Я бот NovaAI.\n\n" +
       "Команды:\n" +
       "/start — приветствие и наши сервисы\n" +
+      "/NovaAI Music — найти трек в Telegram\n" +
       "/NovaAI Calculator &lt;пример&gt; — решить пример с объяснением (например: /NovaAI Calculator (8-3)*4^2)\n" +
       "/NovaAI Pictures &lt;опиши&gt; — сгенерировать картинку (например: /NovaAI Pictures кот в шляпе)\n" +
       "/NovaAI Video &lt;опиши&gt; — сгенерировать видео (например: /NovaAI Video закат на море)\n" +
