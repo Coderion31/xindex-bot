@@ -494,9 +494,9 @@ export default async function handler(req, res) {
     return { ok: true };
   }
 
-  // ---------- /NovaAI Pictures <описание> : генерация картинки через Pollinations ----------
-  // Pollinations понимает английские описания и без ключа работает с оговорками.
-  // Чтобы «лес зимой» сгенерировал именно лес — переводим запрос на английский, затем генерируем с ретраями.
+  // ---------- /NovaAI Pictures / Video / Edit : мультимедиа-генерация через Pollinations ----------
+  // Картинки работают и без ключа (бесплатный режим, с водяным знаком).
+  // Видео и редактирование требуют API-ключ (env POLLINATIONS_KEY), иначе бот честно объяснит.
   async function translateRuToEn(text) {
     try {
       const r = await fetch(
@@ -511,6 +511,23 @@ export default async function handler(req, res) {
       }
       return null;
     } catch (e) { return null; }
+  }
+
+  function hasPollinationsKey() {
+    return !!(process.env.POLLINATIONS_KEY && String(process.env.POLLINATIONS_KEY).trim());
+  }
+
+  async function sendMediaFile(kind, blob, filename, caption) {
+    const fd = new FormData();
+    fd.append("chat_id", String(chatId));
+    if (caption) fd.append("caption", caption);
+    fd.append(kind === "video" ? "video" : "photo", blob, filename);
+    const sendR = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/send" + (kind === "video" ? "Video" : "Photo"), {
+      method: "POST",
+      body: fd
+    }).catch(function () { return null; });
+    const sj = sendR ? await sendR.json().catch(function () { return null; }) : null;
+    return sj;
   }
 
   async function handlePictures(message) {
@@ -543,8 +560,16 @@ export default async function handler(req, res) {
       let lastErr = "";
       let blob = null;
       for (let attempt = 1; attempt <= MAX_TRY; attempt++) {
-        const url = "https://image.pollinations.ai/prompt/" + encodeURIComponent(genPrompt) +
-          "?nologo=true&width=512&height=512&seed=" + Math.floor(Math.random() * 100000);
+        // С ключом — качественные модели и без водяного знака; без ключа — бесплатный режим (сознательно оставляем nologo=true)
+        let url;
+        if (hasPollinationsKey()) {
+          url = "https://gen.pollinations.ai/image/" + encodeURIComponent(genPrompt) +
+            "?model=black-forest-labs/flux.1-schnell&width=1024&height=1024&seed=" + Math.floor(Math.random() * 100000) +
+            "&key=" + encodeURIComponent(String(process.env.POLLINATIONS_KEY).trim());
+        } else {
+          url = "https://image.pollinations.ai/prompt/" + encodeURIComponent(genPrompt) +
+            "?nologo=true&width=512&height=512&seed=" + Math.floor(Math.random() * 100000);
+        }
         try {
           const imgResp = await fetch(url, { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" }, redirect: "follow" });
           if (!imgResp || !imgResp.ok) {
@@ -567,34 +592,196 @@ export default async function handler(req, res) {
       }
 
       if (!blob) {
+        let extra = "";
+        if (!hasPollinationsKey()) {
+          extra = "\n\n💡 Без ключа генерация ограничена (водяной знак, очередь). Чтобы получать картинки без знака и быстрее — нужен ключ Pollinations (env POLLINATIONS_KEY).";
+        }
         await tgSend({
           text: "⚠️ Не получилось сгенерировать картинку (" + lastErr + ").\n" +
-            "Сервис генерации иногда занят — попробуй через минуту или напиши запрос проще."
+            "Сервис генерации иногда занят — попробуй через минуту или напиши запрос проще." + extra
         }).catch(function () { return null; });
         return { ok: true };
       }
 
-      // Отправляем фото в Telegram как файл (надёжнее, чем по URL)
-      const fd = new FormData();
-      fd.append("chat_id", String(chatId));
-      fd.append("caption", "🎨 " + prompt);
-      fd.append("photo", blob, "image.jpg");
-      const sendR = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendPhoto", {
-        method: "POST",
-        body: fd
-      }).catch(function () { return null; });
-      const sj = sendR ? await sendR.json().catch(function () { return null; }) : null;
+      const sj = await sendMediaFile("photo", blob, "image.jpg", "🎨 " + prompt);
       if (sj && sj.ok) {
         return { ok: true };
       }
-      // Не смогли отправить фото — кидаем ссылку
       const sendErr = (sj && sj.description) || "unknown";
       await tgSend({
-        text: "Картинка готова, но Telegram не смог её отправить (" + sendErr + ").\nВот ссылка: https://image.pollinations.ai/prompt/" + encodeURIComponent(genPrompt) + "?nologo=true&width=512&height=512"
+        text: "Картинка готова, но Telegram не смог её отправить (" + sendErr + ").\nВот ссылка: " + (hasPollinationsKey() ? "https://gen.pollinations.ai/image/" + encodeURIComponent(genPrompt) + "?model=black-forest-labs/flux.1-schnell" : "https://image.pollinations.ai/prompt/" + encodeURIComponent(genPrompt) + "?nologo=true&width=512&height=512")
       }).catch(function () { return null; });
       return { ok: true };
     } catch (e) {
       await tgSend({ text: "Ошибка генерации: " + String(e && e.message || e) }).catch(function () { return null; });
+      return { ok: true };
+    }
+  }
+
+  // ---------- /NovaAI Video <описание> : текст → видео ----------
+  async function handleVideo(message) {
+    const msgText = message && message.text ? String(message.text) : "";
+    const m = msgText.match(/^\/novaai\s+video(?:\s+([\s\S]+))?$/i);
+    if (!m) return null;
+
+    const prompt = m[1] ? m[1].trim() : "";
+    if (!prompt) {
+      await tgSend({
+        text: "🎬 <b>NovaAI Video</b>\n\n" +
+          "Напиши, что снять, после команды:\n" +
+          "• <code>/NovaAI Video кот идёт по снегу</code>\n" +
+          "• <code>/NovaAI Video закат на море</code>\n" +
+          "• <code>/NovaAI Video робот танцует</code>\n\n" +
+          "Сгенерирую короткое видео по описанию."
+      });
+      return { ok: true };
+    }
+
+    if (!hasPollinationsKey()) {
+      await tgSend({
+        text: "🎬 <b>NovaAI Video</b>\n\n" +
+          "Видео-генерация требует API-ключ (бесплатно без ключа Pollinations видео не генерирует).\n\n" +
+          "Получи ключ на enter.pollinations.ai и добавь его в переменную <code>POLLINATIONS_KEY</code> — после этого /NovaAI Video заработает."
+      });
+      return { ok: true };
+    }
+
+    await tgSend({ text: "🎬 Генерирую видео (это может занять до минуты)…" }).catch(function () { return null; });
+
+    let genPrompt = prompt;
+    const en = await translateRuToEn(prompt);
+    if (en) genPrompt = en;
+    const key = String(process.env.POLLINATIONS_KEY).trim();
+
+    try {
+      const url = "https://gen.pollinations.ai/video/" + encodeURIComponent(genPrompt) +
+        "?model=google/veo-3.1-fast&duration=4&key=" + encodeURIComponent(key);
+      const vidResp = await fetch(url, { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" }, redirect: "follow" });
+      if (!vidResp || !vidResp.ok) {
+        let errText = "HTTP " + (vidResp && vidResp.status || "нет ответа");
+        try { const ej = await vidResp.json(); if (ej && ej.error && ej.error.message) errText = String(ej.error.message); } catch (e) {}
+        await tgSend({ text: "⚠️ Не получилось сгенерировать видео (" + errText + ").\nПроверь ключ POLLINATIONS_KEY или попробуй позже." }).catch(function () { return null; });
+        return { ok: true };
+      }
+      const blob = await vidResp.blob();
+      if (!blob || blob.size < 1000) {
+        await tgSend({ text: "Видео пустое — попробуй ещё раз." }).catch(function () { return null; });
+        return { ok: true };
+      }
+
+      const sj = await sendMediaFile("video", blob, "video.mp4", "🎬 " + prompt);
+      if (sj && sj.ok) {
+        return { ok: true };
+      }
+      const sendErr = (sj && sj.description) || "unknown";
+      await tgSend({ text: "Видео готово, но Telegram не смог его отправить (" + sendErr + ").\nВот ссылка: " + url }).catch(function () { return null; });
+      return { ok: true };
+    } catch (e) {
+      await tgSend({ text: "Ошибка видео: " + String(e && e.message || e) }).catch(function () { return null; });
+      return { ok: true };
+    }
+  }
+
+  // ---------- /NovaAI Edit <что изменить> : редактирование приложенной картинки ----------
+  async function handleEdit(message) {
+    const msgText = message && message.text ? String(message.text) : "";
+    const m = msgText.match(/^\/novaai\s+edit(?:\s+([\s\S]+))?$/i);
+    if (!m) return null;
+
+    const prompt = m[1] ? m[1].trim() : "";
+    if (!prompt) {
+      await tgSend({
+        text: "✏️ <b>NovaAI Edit</b>\n\n" +
+          "Отправь <b>картинку</b> с подписью:\n" +
+          "<code>/NovaAI Edit добавь луну</code>\n" +
+          "или\n" +
+          "<code>/NovaAI Edit убери предмет с фона</code>\n\n" +
+          "Прикрепи фото к сообщению — я отредактирую его по твоей инструкции."
+      });
+      return { ok: true };
+    }
+
+    // Нужна приложенная картинка от пользователя
+    const photo = message && message.photo && message.photo.length ? message.photo[message.photo.length - 1] : null;
+    if (!photo) {
+      await tgSend({
+        text: "✏️ Чтобы отредактировать картинку, <b>прикрепи её к сообщению</b> вместе с командой:\n" +
+          "<code>/NovaAI Edit добавь луну</code>\n\n(сейчас я вижу только текст, без фото)"
+      });
+      return { ok: true };
+    }
+
+    if (!hasPollinationsKey()) {
+      await tgSend({
+        text: "✏️ Редактирование картинок требует API-ключ (бесплатно без ключа Pollinations редактирование не работает).\n\n" +
+          "Получи ключ на enter.pollinations.ai и добавь его в переменную <code>POLLINATIONS_KEY</code>."
+      });
+      return { ok: true };
+    }
+
+    await tgSend({ text: "✏️ Редактирую картинку…" }).catch(function () { return null; });
+    const key = String(process.env.POLLINATIONS_KEY).trim();
+
+    try {
+      // Скачиваем присланное фото из Telegram
+      const fileR = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/getFile?file_id=" + photo.file_id)
+        .catch(function () { return null; });
+      const fj = fileR ? await fileR.json().catch(function () { return null; }) : null;
+      if (!fj || !fj.ok || !fj.result || !fj.result.file_path) {
+        await tgSend({ text: "Не смог получить приложенное фото." }).catch(function () { return null; });
+        return { ok: true };
+      }
+      const fileUrl = "https://api.telegram.org/file/bot" + TELEGRAM_TOKEN + "/" + fj.result.file_path;
+      const imgResp = await fetch(fileUrl).catch(function () { return null; });
+      if (!imgResp || !imgResp.ok) {
+        await tgSend({ text: "Не смог скачать фото из Telegram." }).catch(function () { return null; });
+        return { ok: true };
+      }
+      const imgBlob = await imgResp.blob();
+
+      // Отправляем на редактирование (image + prompt)
+      const fd = new FormData();
+      fd.append("image", imgBlob, "source.jpg");
+      fd.append("prompt", prompt);
+      const editResp = await fetch("https://gen.pollinations.ai/v1/images/edits?model=black-forest-labs/flux-3-image&key=" + encodeURIComponent(key), {
+        method: "POST",
+        headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" },
+        body: fd
+      }).catch(function () { return null; });
+      if (!editResp || !editResp.ok) {
+        let errText = "HTTP " + (editResp && editResp.status || "нет ответа");
+        try { const ej = await editResp.json(); if (ej && ej.error && ej.error.message) errText = String(ej.error.message); } catch (e) {}
+        await tgSend({ text: "⚠️ Не получилось отредактировать (" + errText + ").\nПроверь ключ POLLINATIONS_KEY или попробуй позже." }).catch(function () { return null; });
+        return { ok: true };
+      }
+
+      let resultBlob = await editResp.blob();
+      // OpenAI-совместимый эндпоинт может вернуть JSON с b64_json
+      if (resultBlob && resultBlob.size > 0 && (editResp.headers.get("content-type") || "").indexOf("application/json") !== -1) {
+        const jr = await editResp.json().catch(function () { return null; });
+        let b64 = "";
+        if (jr && jr.data && jr.data[0]) b64 = jr.data[0].b64_json || "";
+        if (b64) {
+          const bin = atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let bi = 0; bi < bin.length; bi++) bytes[bi] = bin.charCodeAt(bi);
+          resultBlob = new Blob([bytes], { type: "image/jpeg" });
+        }
+      }
+      if (!resultBlob || resultBlob.size < 1000) {
+        await tgSend({ text: "Результат редактирования пустой — попробуй ещё раз." }).catch(function () { return null; });
+        return { ok: true };
+      }
+
+      const sj = await sendMediaFile("photo", resultBlob, "edit.jpg", "✏️ " + prompt);
+      if (sj && sj.ok) {
+        return { ok: true };
+      }
+      const sendErr = (sj && sj.description) || "unknown";
+      await tgSend({ text: "Готово, но Telegram не смог отправить результат (" + sendErr + ")." }).catch(function () { return null; });
+      return { ok: true };
+    } catch (e) {
+      await tgSend({ text: "Ошибка редактирования: " + String(e && e.message || e) }).catch(function () { return null; });
       return { ok: true };
     }
   }
@@ -912,6 +1099,18 @@ async function sendAudioByName(chatKey, name) {
       return;
     }
 
+    const video = await handleVideo(update.message);
+    if (video) {
+      res.status(200).json({ ok: true });
+      return;
+    }
+
+    const edit = await handleEdit(update.message);
+    if (edit) {
+      res.status(200).json({ ok: true });
+      return;
+    }
+
     const nova = await handleNova(update.message.text);
     if (nova) {
       res.status(200).json({ ok: true });
@@ -979,7 +1178,9 @@ async function sendAudioByName(chatKey, name) {
       "Что я умею:\n" +
       "🎵 /NovaAI Music — пришлю музыку файлом (напиши название после команды или отдельным сообщением)\n" +
       "🧮 /NovaAI Calculator <пример> — решу пример и объясню решение по шагам (например: /NovaAI Calculator 2+2*2)\n" +
-      "🎨 /NovaAI Pictures <опиши> — нарисую картинку (например: /NovaAI Pictures лес зимой)\n" +
+      "🎨 /NovaAI Pictures <опиши> — сгенерирую картинку (например: /NovaAI Pictures лес зимой)\n" +
+      "🎬 /NovaAI Video <опиши> — сгенерирую видео (например: /NovaAI Video кот идёт по снегу)\n" +
+      "✏️ /NovaAI Edit <что изменить> — отредактирую приложенную картинку (нужно фото + текст)\n" +
       "📚 /NovaAI <вопрос> — найду ответ (например: /NovaAI холодная война)\n" +
       "📨 Любое сообщение в личку перешлю в твою группу/канал";
 
@@ -995,7 +1196,9 @@ async function sendAudioByName(chatKey, name) {
       "Команды:\n" +
       "/start — приветствие и наши сервисы\n" +
       "/NovaAI Calculator <пример> — решить пример с объяснением (например: /NovaAI Calculator (8-3)*4^2)\n" +
-      "/NovaAI Pictures <опиши> — нарисовать картинку (например: /NovaAI Pictures кот в шляпе)\n" +
+      "/NovaAI Pictures <опиши> — сгенерировать картинку (например: /NovaAI Pictures кот в шляпе)\n" +
+      "/NovaAI Video <опиши> — сгенерировать видео (например: /NovaAI Video закат на море)\n" +
+      "/NovaAI Edit <что изменить> — отредактировать приложенную картинку\n" +
       "/NovaAI <вопрос> — я найду ответ\n" +
       "/forward_info — узнать ID группы/канала для пересылки\n\n" +
       "Напиши что-нибудь в личку — перешлю твоё сообщение в группу/канал.";
