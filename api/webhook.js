@@ -349,7 +349,7 @@ export default async function handler(req, res) {
           const searchRes = await fetch(
             "https://ru.wikipedia.org/w/api.php?action=query&list=search&srsearch=" + enc +
             "&srlimit=3&format=json&origin=*&utf8=1",
-            { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
+            { headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" } }
           );
           const searchJson = await searchRes.json();
           const hits = searchJson && searchJson.query && searchJson.query.search ? searchJson.query.search : [];
@@ -358,7 +358,7 @@ export default async function handler(req, res) {
           const extractRes = await fetch(
             "https://ru.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=" +
             encodeURIComponent(topTitle) + "&format=json&origin=*&utf8=1&exintro=1&exlimit=1",
-            { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
+            { headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" } }
           );
           const extractJson = await extractRes.json();
           const pages = extractJson && extractJson.query && extractJson.query.pages ? extractJson.query.pages : {};
@@ -396,7 +396,7 @@ export default async function handler(req, res) {
         return;
       }
     }
-    res.status(200).send("XINDEX Bot webhook is running.");
+    res.status(200).send("NovaAI Bot webhook is running.");
     return;
   }
 
@@ -501,7 +501,7 @@ export default async function handler(req, res) {
     try {
       const r = await fetch(
         "https://translate.googleapis.com/translate_a/single?client=gtx&sl=ru&tl=en&dt=t&q=" + encodeURIComponent(text),
-        { headers: { "User-Agent": "Mozilla/5.0 XINDEXBot" } }
+        { headers: { "User-Agent": "Mozilla/5.0 NovaAIBot" } }
       );
       if (!r.ok) return null;
       const j = await r.json();
@@ -571,7 +571,7 @@ export default async function handler(req, res) {
             "?nologo=true&width=512&height=512&seed=" + Math.floor(Math.random() * 100000);
         }
         try {
-          const imgResp = await fetch(url, { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" }, redirect: "follow" });
+          const imgResp = await fetch(url, { headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" }, redirect: "follow" });
           if (!imgResp || !imgResp.ok) {
             lastErr = "HTTP " + (imgResp && imgResp.status || "нет ответа");
             if (attempt < MAX_TRY) { await new Promise(r => setTimeout(r, 2500)); }
@@ -656,7 +656,7 @@ export default async function handler(req, res) {
     try {
       const url = "https://gen.pollinations.ai/video/" + encodeURIComponent(genPrompt) +
         "?model=google/veo-3.1-fast&duration=4&key=" + encodeURIComponent(key);
-      const vidResp = await fetch(url, { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" }, redirect: "follow" });
+      const vidResp = await fetch(url, { headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" }, redirect: "follow" });
       if (!vidResp || !vidResp.ok) {
         let errText = "HTTP " + (vidResp && vidResp.status || "нет ответа");
         try { const ej = await vidResp.json(); if (ej && ej.error && ej.error.message) errText = String(ej.error.message); } catch (e) {}
@@ -745,7 +745,7 @@ export default async function handler(req, res) {
       fd.append("prompt", prompt);
       const editResp = await fetch("https://gen.pollinations.ai/v1/images/edits?model=black-forest-labs/flux-3-image&key=" + encodeURIComponent(key), {
         method: "POST",
-        headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" },
+        headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" },
         body: fd
       }).catch(function () { return null; });
       if (!editResp || !editResp.ok) {
@@ -802,7 +802,7 @@ export default async function handler(req, res) {
       const searchRes = await fetch(
         "https://ru.wikipedia.org/w/api.php?action=query&list=search&srsearch=" + enc +
         "&srlimit=3&format=json&origin=*&utf8=1",
-        { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
+        { headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" } }
       );
       const searchJson = await searchRes.json();
       const hits = searchJson && searchJson.query && searchJson.query.search ? searchJson.query.search : [];
@@ -815,7 +815,7 @@ export default async function handler(req, res) {
       const extractRes = await fetch(
         "https://ru.wikipedia.org/w/api.php?action=query&prop=extracts&explaintext=1&titles=" +
         encodeURIComponent(topTitle) + "&format=json&origin=*&utf8=1&exintro=1&exlimit=1",
-        { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
+        { headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" } }
       );
       const extractJson = await extractRes.json();
       const pages = extractJson && extractJson.query && extractJson.query.pages ? extractJson.query.pages : {};
@@ -1123,7 +1123,7 @@ export default async function handler(req, res) {
       const repo = process.env.STATE_REPO || "Coderion31/xindex-bot-state";
       const tok = process.env.GITHUB_STATE_TOKEN || "";
       const r = await fetch("https://api.github.com/repos/" + repo + "/contents/state.json", {
-        headers: { Authorization: "Bearer " + tok, "User-Agent": "XINDEXBot/1.0", Accept: "application/vnd.github+json" }
+        headers: { Authorization: "Bearer " + tok, "User-Agent": "NovaAIBot/1.0", Accept: "application/vnd.github+json" }
       });
       if (!r.ok) return {};
       const j = await r.json();
@@ -1136,7 +1136,7 @@ export default async function handler(req, res) {
       const repo = process.env.STATE_REPO || "Coderion31/xindex-bot-state";
       const tok = process.env.GITHUB_STATE_TOKEN || "";
       const read = await fetch("https://api.github.com/repos/" + repo + "/contents/state.json", {
-        headers: { Authorization: "Bearer " + tok, "User-Agent": "XINDEXBot/1.0", Accept: "application/vnd.github+json" }
+        headers: { Authorization: "Bearer " + tok, "User-Agent": "NovaAIBot/1.0", Accept: "application/vnd.github+json" }
       });
       const cur = read.ok ? await read.json() : { sha: null };
       const body = {
@@ -1146,7 +1146,7 @@ export default async function handler(req, res) {
       };
       const w = await fetch("https://api.github.com/repos/" + repo + "/contents/state.json", {
         method: "PUT",
-        headers: { Authorization: "Bearer " + tok, "User-Agent": "XINDEXBot/1.0", "Content-Type": "application/json", Accept: "application/vnd.github+json" },
+        headers: { Authorization: "Bearer " + tok, "User-Agent": "NovaAIBot/1.0", "Content-Type": "application/json", Accept: "application/vnd.github+json" },
         body: JSON.stringify(body)
       });
       return w.ok;
@@ -1209,7 +1209,7 @@ async function sendAudioByName(chatKey, name) {
       for (const cand of candidates) {
         try {
           const audioResp = await fetch(cand.url, {
-            headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" },
+            headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" },
             redirect: "follow"
           });
           if (!audioResp || !audioResp.ok) { lastErr = "HTTP " + (audioResp && audioResp.status); continue; }
@@ -1251,7 +1251,7 @@ async function sendAudioByName(chatKey, name) {
       const r = await fetch(
         "https://commons.wikimedia.org/w/api.php?action=query&list=search&srsearch=" + enc +
         "&srnamespace=6&srlimit=10&format=json&origin=*&utf8=1",
-        { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
+        { headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" } }
       );
       const j = await r.json();
       const hits = j && j.query && j.query.search ? j.query.search : [];
@@ -1273,7 +1273,7 @@ async function sendAudioByName(chatKey, name) {
       const r = await fetch(
         "https://archive.org/advancedsearch.php?q=" + encodeURIComponent(q) +
         "+AND+mediatype%3Aaudio&fl%5B%5D=identifier&fl%5B%5D=title&rows=10&output=json",
-        { headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" } }
+        { headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" } }
       );
       const j = await r.json();
       const docs = j && j.response && j.response.docs ? j.response.docs : [];
@@ -1283,7 +1283,7 @@ async function sendAudioByName(chatKey, name) {
         let meta = null;
         try {
           const metaResp = await fetch("https://archive.org/metadata/" + encodeURIComponent(d.identifier), {
-            headers: { "User-Agent": "XINDEXBot/1.0 (Telegram)" }
+            headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" }
           });
           meta = await metaResp.json();
         } catch (e) { continue; }
@@ -1425,7 +1425,7 @@ async function sendAudioByName(chatKey, name) {
 
   if (update.message && update.message.text === "/start") {
     text =
-      "👋 <b>Добро пожаловать в XINDEX Bot!</b>\n\n" +
+      "👋 <b>Добро пожаловать в NovaAI Bot!</b>\n\n" +
       "Что я умею:\n" +
       "🎵 /NovaAI Music — пришлю музыку файлом (напиши название после команды или отдельным сообщением)\n" +
       "🧮 /NovaAI Calculator <пример> — решу пример и объясню решение по шагам (например: /NovaAI Calculator 2+2*2)\n" +
@@ -1440,11 +1440,11 @@ async function sendAudioByName(chatKey, name) {
     text =
       "ℹ️ <b>О сервисах</b>\n\n" +
       "🎮 Сервис игр — это наше игровое пространство.\n" +
-      "🎵 Сервис музыки — XINDEX MUSIC, демо музыкального стриминга.\n\n" +
+      "🎵 Сервис музыки — NovaAI MUSIC, демо музыкального стриминга.\n\n" +
       "Кнопки выше ведут на наши сайты. Приятного пользования!";
   } else if (update.message && update.message.text) {
     text =
-      "Привет! Я бот XINDEX.\n\n" +
+      "Привет! Я бот NovaAI.\n\n" +
       "Команды:\n" +
       "/start — приветствие и наши сервисы\n" +
       "/NovaAI Calculator <пример> — решить пример с объяснением (например: /NovaAI Calculator (8-3)*4^2)\n" +
