@@ -1293,167 +1293,260 @@ export default async function handler(req, res) {
     if (!response.ok) throw new Error("Cannot save bot state: HTTP " + response.status);
   }
 
-  // ---------- /NovaAI Music : поиск аудио в Wikimedia Commons ----------
+  // ---------- /NovaAI Music ----------
+  const MUSIC_PROMPT = "Какой трек найти? Напиши «Исполнитель — название» или только название.";
+  const MUSIC_LIMIT = 25 * 1024 * 1024;
+  const AUDIO_EXTENSION = /\.(mp3|m4a|ogg|oga|opus|wav|flac|aac)$/i;
+  const PLAYER_EXTENSION = /\.(mp3|m4a)$/i;
+  const MUSIC_HEADERS = { "User-Agent": "XINDEXBot/1.0 (https://github.com/Coderion31/xindex-bot)" };
+
   async function handleMusic(message) {
-    const chatKey = String(message.chat && message.chat.id || "");
-    const msgText = message.text || "";
-    const m = msgText.match(/^\/novaai\s+music(?:\s+([\s\S]+))?$/i);
+    const command = message.text.match(/^\/novaai\s+music(?:\s+([\s\S]+))?$/i);
+    const reply = message.reply_to_message;
+    const addressed = String(reply?.from?.id) === TELEGRAM_TOKEN.split(":")[0] &&
+      (reply.text === MUSIC_PROMPT || reply.text === "Название музыки?");
 
-    if (m) {
-      const asked = m[1] ? m[1].trim() : "";
-      if (asked) {
-        // /NovaAI Music название — сразу ищем
-        await sendAudioByName(chatKey, asked);
-      } else {
-        // /NovaAI Music — ставим ожидание названия в state
-        const st = await stateRead();
-        st.music_pending = st.music_pending || {};
-        st.music_pending[chatKey] = Date.now();
-        await stateWrite(st);
-        await tgSend({ text: "Название музыки?" });
-      }
-      return { ok: true };
+    if (!command && (!addressed || message.text.startsWith("/"))) return false;
+
+    const name = (command ? (command[1] || "") : message.text).trim();
+    if (!name) {
+      await tgSend({
+        text: MUSIC_PROMPT,
+        reply_markup: { force_reply: true, selective: true, input_field_placeholder: "Исполнитель — название" },
+        reply_parameters: { message_id: message.message_id },
+        message_thread_id: message.is_topic_message ? message.message_thread_id : undefined
+      });
+    } else {
+      await sendAudioByName(message, name);
     }
-
-    if (msgText.startsWith("/")) return null;
-
-    // Если ждём название и пришло обычное сообщение — ищем
-    const st = await stateRead();
-    const pend = st.music_pending && st.music_pending[chatKey];
-    if (pend && msgText.indexOf("/") !== 0) {
-      delete st.music_pending[chatKey];
-      await stateWrite(st);
-      await sendAudioByName(chatKey, msgText);
-      return { ok: true };
-    }
-
-    return null;
+    return true;
   }
 
-  async function sendAudioByName(chatKey, name) {
-    const q = name.trim();
-    if (!q) {
-      await tgSend({ text: "Название трека?" });
+  function musicKey(text) {
+    return text.normalize("NFKC").toLowerCase().replace(/ё/g, "е")
+      .replace(/['’]/g, "").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  }
+
+  function trackMatch(query, track) {
+    const title = musicKey(track.title);
+    const artist = musicKey(track.artist);
+    const combined = artist ? [artist + " " + title, title + " " + artist] : [];
+    if (query.artist) {
+      if (query.title === title && query.artist === artist) return 3;
+      if (combined.includes(query.full) || title === query.full || title === query.reversed) return 2;
+      return 0;
+    }
+    if (combined.includes(query.full)) return 3;
+    return query.full === title ? 2 : 0;
+  }
+
+  async function musicFetch(url) {
+    const response = await fetch(url, { headers: MUSIC_HEADERS, signal: AbortSignal.timeout(7000) });
+    if (!response.ok) throw new Error("Music source HTTP " + response.status);
+    return response.json();
+  }
+
+  async function sendAudioByName(message, name) {
+    const [artist, title] = name.split(/\s+[-–—]\s+(.+)/s);
+    const query = {
+      title: musicKey(title || name),
+      artist: title ? musicKey(artist) : "",
+      full: musicKey(name),
+      reversed: title ? musicKey(title + " " + artist) : ""
+    };
+    const thread = message.is_topic_message ? message.message_thread_id : undefined;
+    const say = (text) => tgSend({ text, message_thread_id: thread });
+    if (!query.title || name.length > 200) {
+      await say("Укажи название трека и, если знаешь, исполнителя. До 200 символов.");
       return;
     }
-    await tgSend({ text: "Ищу: " + escapeHtml(q) }).catch(function () { return null; });
-    try {
-      // 1) Ищем в Wikimedia Commons, 2) фолбэк Internet Archive
-      let candidates = await commonsFind(q);
-      if (!candidates || !candidates.length) candidates = await archiveFind(q);
-      if (!candidates || !candidates.length) {
-        await tgSend({ text: "Не нашёл аудио по запросу: " + escapeHtml(q) + ".\nПопробуй другое название (лучше по-английски): например /NovaAI Music relaxing music" });
-        return;
-      }
-      // 3) Скачиваем файл и загружаем в Telegram multipart-ом; пробуем по очереди
-      const MAX = 25 * 1024 * 1024; // 25 МБ — безопасно для serverless и лимита Telegram
-      let lastErr = "";
-      for (const cand of candidates) {
-        try {
-          const audioResp = await fetch(cand.url, {
-            headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" },
-            redirect: "follow"
-          });
-          if (!audioResp || !audioResp.ok) { lastErr = "HTTP " + (audioResp && audioResp.status); continue; }
-          const blob = await audioResp.blob();
-          if (!blob || blob.size === 0) { lastErr = "empty file"; continue; }
-          if (blob.size > MAX) { lastErr = "too big (" + Math.round(blob.size / 1048576) + " МБ)"; continue; }
-          const ext = cand.title.match(/\.([a-zA-Z0-9]+)$/) ? cand.title.match(/\.([a-zA-Z0-9]+)$/)[1].toLowerCase() : "mp3";
-          const filename = "audio_1." + (["mp3", "ogg", "oga", "opus", "wav", "flac", "m4a"].indexOf(ext) !== -1 ? ext : "mp3");
-          const fd = new FormData();
-          fd.append("chat_id", String(chatKey));
-          fd.append("title", cand.title || q);
-          fd.append("performer", cand.source || "Internet Archive");
-          fd.append("audio", blob, filename);
-          const sendR = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/sendAudio", {
-            method: "POST",
-            body: fd
-          }).catch(function () { return null; });
-          const sj = sendR ? await sendR.json().catch(function () { return null; }) : null;
-          if (sj && sj.ok) {
-            return; // отправлено
-          }
-          lastErr = (sj && sj.description) || "unknown";
-        } catch (e) {
-          lastErr = String(e && e.message || e);
-        }
-      }
-      // 4) Не удалось отправить ни один файл — кидаем ссылку на первый
-      await tgSend({ text: "Не смог отправить аудиофайл (" + lastErr + "). Но вот оно: " + candidates[0].url });
-    } catch (e) {
-      await tgSend({ text: "Ошибка при поиске: " + String(e && e.message || e) }).catch(function () { return null; });
+
+    await say("🔎 Ищу: " + escapeHtml(name)).catch(() => null);
+    const results = await Promise.allSettled([
+      audiusFind(name, title, query),
+      archiveFind(name, title, query),
+      commonsFind(name, title)
+    ]);
+    const matches = results.flatMap(result => result.status === "fulfilled" ? result.value : [])
+      .map(track => ({ ...track, score: trackMatch(query, track) }))
+      .filter(track => track.score > 0)
+      .sort((a, b) => b.score - a.score ||
+        Number(PLAYER_EXTENSION.test(b.filename)) - Number(PLAYER_EXTENSION.test(a.filename)));
+
+    if (!matches.length) {
+      const unavailable = results.some(result => result.status === "rejected");
+      await say((unavailable ? "Часть каталогов сейчас недоступна. " : "") +
+        "Точного совпадения с доступным аудиофайлом не нашёл. Попробуй «/NovaAI Music Исполнитель — название».");
+      return;
     }
+
+    const best = matches.filter(track => track.score === matches[0].score);
+    const artists = [...new Map(best.filter(track => track.artist)
+      .map(track => [musicKey(track.artist), track.artist])).values()];
+    if (!query.artist && best[0].score === 2 && artists.length > 1) {
+      await say("Нашёл треки с таким названием у разных исполнителей: " +
+        artists.slice(0, 5).map(escapeHtml).join(", ") +
+        ".\nУточни запрос: /NovaAI Music Исполнитель — название");
+      return;
+    }
+
+    const bestArtist = musicKey(best[0].artist);
+    const candidates = [...new Map(best.filter(track => !bestArtist || !track.artist || musicKey(track.artist) === bestArtist)
+      .map(track => [track.url, track])).values()];
+    for (const track of candidates.slice(0, 3)) {
+      const sent = await uploadTrack(track, thread).catch(() => false);
+      if (sent) return;
+    }
+    await say("Нашёл точное совпадение, но загрузить файл в Telegram не получилось. " +
+      '<a href="' + escapeHtml(best[0].page) + '">Открыть трек в каталоге</a>.');
   }
 
-  // Поиск аудиофайла в Wikimedia Commons (вернём список кандидатов)
-  async function commonsFind(q) {
-    const out = [];
+  async function uploadTrack(track, thread) {
+    const response = await fetch(track.url, {
+      headers: MUSIC_HEADERS,
+      signal: AbortSignal.timeout(12000)
+    });
+    if (response.status !== 200 || !response.body) return false;
+    const size = Number(response.headers.get("content-length"));
+    const type = (response.headers.get("content-type") || "").split(";")[0].toLowerCase();
+    if (size > MUSIC_LIMIT || !/^(?:audio\/|application\/(?:ogg$|octet-stream$|x-ogg$)|binary\/octet-stream$)/.test(type)) {
+      await response.body.cancel();
+      return false;
+    }
+
+    const chunks = [];
+    let total = 0;
+    const reader = response.body.getReader();
     try {
-      const enc = encodeURIComponent(q + " filemime:audio/*");
-      const r = await fetch(
-        "https://commons.wikimedia.org/w/api.php?action=query&list=search&srsearch=" + enc +
-        "&srnamespace=6&srlimit=10&format=json&origin=*&utf8=1",
-        { headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" } }
-      );
-      const j = await r.json();
-      const hits = j && j.query && j.query.search ? j.query.search : [];
-      for (const h of hits) {
-        const ext = (h.title.match(/\.([a-zA-Z0-9]+)$/) || [])[1];
-        if (ext && ["mp3", "ogg", "oga", "opus", "wav", "flac", "m4a"].indexOf(ext.toLowerCase()) !== -1) {
-          out.push({ url: "https://commons.wikimedia.org/wiki/Special:FilePath/" + encodeURIComponent(h.title), title: h.title, source: "Wikimedia Commons" });
-          if (out.length >= 4) break;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MUSIC_LIMIT) {
+          await reader.cancel();
+          return false;
         }
+        chunks.push(value);
       }
-    } catch (e) {}
-    return out;
+    } finally {
+      reader.releaseLock();
+    }
+    if (!total) return false;
+
+    const canPlay = PLAYER_EXTENSION.test(track.filename);
+    const form = new FormData();
+    form.set("chat_id", String(chatId));
+    if (thread) form.set("message_thread_id", String(thread));
+    form.set("parse_mode", "HTML");
+    const credit = [track.artist, track.title].filter(Boolean).join(" — ");
+    form.set("caption", escapeHtml(credit.slice(0, 160)) + '\n<a href="' +
+      escapeHtml(track.page) + '">Источник: ' + track.source + '</a>');
+    if (canPlay) {
+      form.set("title", track.title.slice(0, 100));
+      if (track.artist) form.set("performer", track.artist.slice(0, 100));
+    }
+    form.set(canPlay ? "audio" : "document", new Blob(chunks, { type }), track.filename);
+
+    const method = canPlay ? "sendAudio" : "sendDocument";
+    const sent = await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/" + method, {
+      method: "POST", body: form, signal: AbortSignal.timeout(20000)
+    });
+    return sent.ok && (await sent.json()).ok;
   }
 
-  // Поиск аудио в Internet Archive (advancedsearch + метаданные; фильтр по размеру)
-  async function archiveFind(q) {
-    const out = [];
-    try {
-      const r = await fetch(
-        "https://archive.org/advancedsearch.php?q=" + encodeURIComponent(q) +
-        "+AND+mediatype%3Aaudio&fl%5B%5D=identifier&fl%5B%5D=title&rows=10&output=json",
-        { headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" } }
-      );
-      const j = await r.json();
-      const docs = j && j.response && j.response.docs ? j.response.docs : [];
-      const MAX = 25 * 1024 * 1024;
-      for (const d of docs) {
-        if (!d.identifier) continue;
-        let meta = null;
-        try {
-          const metaResp = await fetch("https://archive.org/metadata/" + encodeURIComponent(d.identifier), {
-            headers: { "User-Agent": "NovaAIBot/1.0 (Telegram)" }
-          });
-          meta = await metaResp.json();
-        } catch (e) { continue; }
-        const files = meta && meta.files ? meta.files : [];
-        for (const f of files) {
-          if (!f || !f.name) continue;
-          const low = f.name.toLowerCase();
-          // Пропускаем служебные файлы
-          if (low.indexOf("_meta.xml") !== -1 || low.indexOf("_files.xml") !== -1 || low.indexOf("_reviews.xml") !== -1 ||
-              low.indexOf("_djvu.xml") !== -1 || low.indexOf("_text.pdf") !== -1 || low.indexOf("_orig") !== -1 ||
-              low.indexOf(".jpg") !== -1 || low.indexOf(".png") !== -1 || low.indexOf(".gif") !== -1 ||
-              low.indexOf(".torrent") !== -1 || low.indexOf(".sqlite") !== -1) continue;
-          const ext = (f.name.match(/\.([a-zA-Z0-9]+)$/) || [])[1];
-          if (ext && ["mp3", "ogg", "oga", "opus", "wav", "flac", "m4a"].indexOf(ext.toLowerCase()) !== -1) {
-            const size = Number(f.size || 0);
-            if (size && size > 0 && size > MAX) continue; // слишком большой — пропускаем
-            const title = (d.title ? String(d.title) : d.identifier).slice(0, 100);
-            out.push({
-              url: "https://archive.org/download/" + encodeURIComponent(d.identifier) + "/" + encodeURIComponent(f.name),
-              title: title,
-              source: "Internet Archive"
-            });
-            if (out.length >= 5) return out;
-          }
+  async function audiusFind(name, title, query) {
+    const base = "https://api.audius.co/v1/tracks/";
+    const search = new URLSearchParams({ query: title || name, limit: "25" });
+    const data = await musicFetch(base + "search?" + search);
+    return (data.data || []).filter(track => track.is_downloadable === true && !track.download_conditions && !track.is_stream_gated &&
+      !track.is_unlisted && typeof track.title === "string" && /^[A-Za-z0-9]+$/.test(track.id))
+      .map(track => {
+        const [creditedArtist, creditedTitle] = track.title.split(/\s+[-–—]\s+(.+)/s);
+        const displayArtist = track.user?.name || "";
+        const useCredit = creditedTitle && query.artist && musicKey(creditedArtist) === query.artist;
+        const trackTitle = useCredit ? creditedTitle : track.title;
+        return {
+          title: trackTitle, artist: useCredit ? creditedArtist : displayArtist,
+          filename: trackTitle.slice(0, 100).replace(/[\/\\]/g, "_") + ".mp3",
+          url: base + track.id + "/stream",
+          page: "https://audius.co" + (track.permalink?.startsWith("/") ? track.permalink : "/tracks/" + track.id),
+          source: "Audius"
+        };
+      });
+  }
+
+  async function archiveFind(name, title, query) {
+    const phrase = (title || name).replace(/["\\]/g, " ");
+    const terms = name.match(/[\p{L}\p{N}]+/gu) || [];
+    const search = new URLSearchParams({
+      q: 'mediatype:audio AND -access-restricted-item:true AND (title:"' + phrase + '" OR (' +
+        terms.slice(0, 12).map(term => '"' + term + '"').join(" AND ") + "))",
+      rows: "10", output: "json"
+    });
+    for (const field of ["identifier", "title", "creator"]) search.append("fl[]", field);
+    const catalog = await musicFetch("https://archive.org/advancedsearch.php?" + search);
+    if (!Array.isArray(catalog.response?.docs)) throw new Error("Unexpected Internet Archive search response");
+    const docs = catalog.response.docs.filter(item => /^[A-Za-z0-9_.-]+$/.test(item.identifier));
+    docs.sort((a, b) => trackMatch(query, archiveCredit(b)) - trackMatch(query, archiveCredit(a)));
+    const items = await Promise.allSettled(docs.slice(0, 8).map(async item => {
+      const id = encodeURIComponent(item.identifier);
+      const data = await musicFetch("https://archive.org/metadata/" + id);
+      const files = (data.files || []).filter(file => typeof file.name === "string" &&
+        AUDIO_EXTENSION.test(file.name) && file.private !== "true" && file.private !== true && Number(file.size || 0) <= MUSIC_LIMIT);
+      const albumCredit = archiveCredit(item);
+      const fileTitles = new Set(files.map(file => musicKey(archiveTrackTitle(file))));
+      return files.map(file => {
+        const track = {
+          title: archiveTrackTitle(file),
+          artist: archiveCredit(file).artist || albumCredit.artist,
+          filename: file.name.split("/").at(-1),
+          url: "https://archive.org/download/" + id + "/" + file.name.split("/").map(encodeURIComponent).join("/"),
+          page: "https://archive.org/details/" + id,
+          source: "Internet Archive"
+        };
+        // Заголовок записи применим, если в ней одна дорожка в одном или нескольких форматах.
+        if (!trackMatch(query, track) && fileTitles.size === 1 && !file.title && trackMatch(query, albumCredit)) {
+          track.title = albumCredit.title;
         }
-      }
-    } catch (e) {}
-    return out;
+        return track;
+      });
+    }));
+    if (items.length && items.every(item => item.status === "rejected")) throw new Error("Internet Archive metadata unavailable");
+    return items.flatMap(item => item.status === "fulfilled" ? item.value : []);
+  }
+
+  function archiveCredit(entry) {
+    const creator = entry.artist || entry.creator || entry.performer;
+    return {
+      title: typeof entry.title === "string" ? entry.title : "",
+      artist: typeof creator === "string" ? creator : Array.isArray(creator) ? creator.filter(x => typeof x === "string").join(", ") : ""
+    };
+  }
+
+  function archiveTrackTitle(file) {
+    return archiveCredit(file).title || file.name.split("/").at(-1).replace(AUDIO_EXTENSION, "").replace(/^\d{1,3}[\s_.-]+/, "");
+  }
+
+  async function commonsFind(name, title) {
+    const term = (title || name).replace(/["\\]/g, " ");
+    const params = new URLSearchParams({
+      action: "query", generator: "search", gsrsearch: '"' + term + '" filetype:audio',
+      gsrnamespace: "6", gsrlimit: "20", prop: "imageinfo", iiprop: "url|mime|size",
+      format: "json", formatversion: "2"
+    });
+    const result = await musicFetch("https://commons.wikimedia.org/w/api.php?" + params);
+    if (result.error) throw new Error("Wikimedia Commons search failed");
+    return (result.query?.pages || []).flatMap(page => {
+      const info = page.imageinfo?.[0];
+      if (!info?.url?.startsWith("https://upload.wikimedia.org/") || info.size > MUSIC_LIMIT) return [];
+      const filename = page.title.replace(/^File:/, "");
+      if (!AUDIO_EXTENSION.test(filename)) return [];
+      return [{
+        title: filename.replace(AUDIO_EXTENSION, ""), artist: "", filename,
+        url: info.url, page: "https://commons.wikimedia.org/wiki/" + encodeURIComponent(page.title),
+        source: "Wikimedia Commons"
+      }];
+    });
   }
 
   // ---------- Маршрутизация ----------
