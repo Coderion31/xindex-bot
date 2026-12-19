@@ -891,29 +891,32 @@ export default async function handler(req, res) {
     { warn: 7, type: "ban", days: 0, label: "вечный бан" }
   ];
 
-  // Встроенный словарь типовых матов и грубостей (в нормализованном виде, без гласных).
-  // Это не «цензура списком», а типичные русские нецензурные корни — бот ругается на «сам» автоматически.
-  const MOD_BUILTIN_WORDS = [
-    "бл*дь", "бл*д", "бля", "бляд", "хуй", "хуя", "хуе", "хуи", "хуё", "пизд", "пиздец", "пздц",
-    "ебал", "ебат", "ебаш", "ёб", "ебан", "ебес", "выеб", "заеб", "наеб", "объеб", "отъеб", "подъеб", "разъеб",
-    "уёб", "еб*н", "муд*к", "мудак", "мудач", "гандон", "гондон", "пидар", "пидор", "петух", "шлюха", "шлюх",
-    "проститутк", "сука", "сук*", "падл", "сволоч", "тварь", "твар", "гад", "козел", "козёл", "осел", "осёл",
-    "долбоеб", "долбаеб", "дебил", "дебильн", "идиот", "идиотск", "кретин", "имбецил", "охрен", "офиге", "ахуе", "афуе",
-    "нах*р", "нахуй", "нафиг", "похуй", "пофиг", "похер", "хер", "хрен", "жопа", "жопу", "гандош", "распизд", "разпизд",
-    "охуен", "охуев", "охуел", "пизда", "пизды", "пизду", "хуйня", "хуета", "херня", "фигня"
-  ];
+  const CYRILLIC_LOOKALIKES = { a: "а", b: "в", c: "с", e: "е", h: "н", k: "к", m: "м",
+    o: "о", p: "р", t: "т", x: "х", y: "у" };
+  const OBSCENE_WORD = /^(?:(?:на|по|не|ни|о|до)?ху(?:й|я|е|и|ю)(?:[а-я]{0,12})|(?:о|а)ху[еия][а-я]{0,12}|(?:за|на|вы|про|от|подъ|объ|у|пере|разъ|по|до|съ|расп)?(?:пизд|долбоеб|долбаеб)[а-я]{0,13}|бля(?:д[а-я]{0,12}|ть)?|(?:за|на|вы|про|отъ?|подъ|объ|у|пере|разъ|по|до|съ)?еб(?:[а-я]{0,1}|а[а-я]{0,11}|ну[а-я]{0,11}|л[а-я]{0,9}|уч[а-я]{0,9})|пздц|муд(?:ак|ач|ил)[а-я]{0,10}|г[ао]ндо[нш][а-я]{0,10}|пид[ао]р[а-я]{0,10}|шлюх[а-я]{0,10}|проститутк[а-я]{0,9}|сук(?:а|и|у|ой|ам|ами|е)?|падл(?:а|ы|у|ой)?|твар(?:ь|и|ью|ям)|сволоч(?:ь|и|ью)|гад(?:а|у|ом|ы)?|козел|осел|петух(?:а|у|и|ом|ов)?|дебил[а-я]{0,9}|идиот[а-я]{0,9}|кретин[а-я]{0,9}|имбецил[а-я]{0,9}|охрен[а-я]{0,9}|офиге[а-я]{0,9}|афуе[а-я]{0,9}|нахер|нафиг|пофиг|похер|хер(?:ня|ню|ом|а|у|ов[а-я]*)?|хрен(?:а|у|ом)?|жоп(?:а|у|е|ы|ой)|фигн(?:я|ю|е|и))$/u;
+  const CENSORED_WORD = /^(?:(?:на|по)?х\*+(?:й|я|е|и|ю)(?:ня)?|х[уе]\*+(?:й|я|и)?|бл\*+д[ьия]?|п[и*]\*+зд[ауы]?|еб\*+н[а-я]*|муд\*+к|сук\*+|нах\*+р)$/u;
 
-  // Нормализация текста: нижний регистр, ё→е, удаляем гласные и мусор, оставляем согласные — чтобы ловить «х*й», «хyй», «хуй!!» и т.п.
-  function modNormalize(text) {
-    return String(text || "")
-      .toLowerCase()
-      .replace(/ё/g, "е")
-      .replace(/[аеёиоуыэюя]/g, "")
-      .replace(/[^a-zа-я0-9]/g, "")
-      .replace(/(.)\1+/g, "$1"); // схлопываем повторяющиеся буквы («хуууй» → «хуй»)
+  function normalizeModerationText(text) {
+    return text.normalize("NFKC").toLowerCase().replace(/ё/g, "е").replace(/\p{Cf}/gu, "");
   }
-  // Нормализуем словарь один раз при старте
-  const MOD_BUILTIN_NORM = MOD_BUILTIN_WORDS.map(function (w) { return modNormalize(w); }).filter(Boolean);
+
+  function normalizeMixedWord(word) {
+    return /[а-я]/u.test(word) ? word.replace(/[abcehkmoptxy]/g, letter => CYRILLIC_LOOKALIKES[letter]) : word;
+  }
+
+  function visibleWords(message) {
+    const raw = message.text || message.caption || "";
+    const entities = message.text ? message.entities : message.caption_entities;
+    const excluded = (entities || []).filter(entity => ["url", "mention", "email", "phone_number", "code", "pre", "blockquote", "expandable_blockquote"].includes(entity.type));
+    // Смещения Telegram относятся к UTF-16. Маскируем их до нормализации текста.
+    let text = raw.split("");
+    for (const entity of excluded) {
+      text.fill(" ", entity.offset, entity.offset + entity.length);
+    }
+    return text.join("")
+      .replace(/(?:https?:\/\/|tg:\/\/|www\.|(?:t\.me|telegram\.me|wa\.me|vk\.com)\/)\S+/gi, " ")
+      .replace(/(?:@[\w]{3,}|[\w.+-]+@[\w.-]+\.[a-z]{2,})/gi, " ");
+  }
 
   function modChatState(st, chatId) {
     st.mod = st.mod || {};
@@ -998,48 +1001,18 @@ export default async function handler(req, res) {
     }).catch(function () { return null; });
   }
 
-  // Проверка, есть ли в тексте мат/запрещённое слово.
-  // Сначала встроенный словарь (нормализованный), затем пользовательские слова админа.
-  // Возвращает само слово из исходного текста (чтобы в предупреждении был виден реальный мат).
   function modFindBadWord(text, words) {
-    const raw = String(text || "");
-    const norm = modNormalize(raw);
-    if (!norm) return null;
-    // Проверяем встроенный словарь (подстрока в нормализованном тексте)
-    for (let i = 0; i < MOD_BUILTIN_NORM.length; i++) {
-      const w = MOD_BUILTIN_NORM[i];
-      if (w && norm.indexOf(w) !== -1) {
-        // Пытаемся достать из исходного текста непрерывный кусок, который нормализуется в совпавший корень
-        const idx = norm.indexOf(w);
-        let start = idx, end = idx + w.length;
-        // Расширяем границы в нормализованной строке до ближайших разделителей (чтобы взять целое «слово»)
-        while (start > 0 && /[a-zа-я0-9]/.test(norm[start - 1])) start--;
-        while (end < norm.length && /[a-zа-я0-9]/.test(norm[end])) end++;
-        // Находим этот кусок в исходном тексте по «скелету» (без гласных — примерно)
-        const found = extractRough(raw, norm.slice(start, end));
-        return found || MOD_BUILTIN_WORDS[i];
+    const normalized = normalizeModerationText(text);
+    for (const token of normalized.matchAll(/[\p{L}\p{N}*]+/gu)) {
+      // Сопоставляем каждое слово отдельно, сохраняя гласные и границы слов.
+      const word = normalizeMixedWord(token[0]).replace(/([а-я])\1+/g, "$1");
+      if (CENSORED_WORD.test(word) || OBSCENE_WORD.test(word.replace(/^\*+|\*+$/g, ""))) {
+        return token[0];
       }
     }
-    // Пользовательские слова админа
-    const low = (" " + raw.toLowerCase() + " ");
-    for (let i = 0; i < (words || []).length; i++) {
-      const w = String(words[i] || "").trim().toLowerCase();
-      if (!w) continue;
-      if (low.indexOf(w) !== -1) return w;
-    }
-    return null;
-  }
-  // Достаёт из исходного текста фрагмент, соответствующий нормализованному «скелету» (по позициям токенов)
-  function extractRough(raw, skeleton) {
-    // Строим карту позиций: каждая буква нормализованной строки откуда пришла (грубо — тот же индекс после удаления гласных/мусора)
-    const lowRaw = raw.toLowerCase().replace(/ё/g, "е");
-    const clean = lowRaw.replace(/[^a-zа-я0-9]/g, "");
-    if (clean.indexOf(skeleton) === -1) return null;
-    // Ищем в исходнике токен, который после нормализации содержит skeleton
-    const m = raw.match(/[а-яa-zё]+/gi) || [];
-    for (let i = 0; i < m.length; i++) {
-      const tok = m[i];
-      if (modNormalize(tok).indexOf(skeleton) !== -1) return tok;
+    for (const item of words || []) {
+      const word = normalizeModerationText(String(item || "").trim());
+      if (word && normalized.includes(word)) return word;
     }
     return null;
   }
@@ -1235,32 +1208,57 @@ export default async function handler(req, res) {
 
   function findAdvertisement(message) {
     const raw = message.text || message.caption || "";
-    const text = raw.normalize("NFKC").toLowerCase().replace(/ё/g, "е").replace(/\p{Cf}/gu, "");
-    const words = " " + text.replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
-    // Прямые вопросы о покупке и просьбы посоветовать продавца часто встречаются в обычной переписке.
-    if (/^ (?:где|у кого|как|можно ли|кто знает где|подскажите где|кто продает) (?:можно |лучше )?(?:купить|заказать|продает|найти|обменять) /.test(words) &&
-        !/ (?:промокод|партнерская ссылка|скидка по коду) /.test(words)) return null;
-
     const entities = message.text ? message.entities : message.caption_entities;
-    const contact = (entities || []).some(entity => ["url", "text_link", "mention", "email", "phone_number"].includes(entity.type)) ||
-      /https?:\/\/|(?:^|[\s(])(?:www\.|(?:t\.me|telegram\.me|wa\.me|vk\.com|avito\.ru)\/|@[a-z\d_]{4,})/iu.test(text) ||
-      / (?:в лс|в личку|в директ|в личные сообщения|по телефону|личные сообщения открыты|dm me|direct message) /.test(words);
-    const price = /\d[\d., ]{0,14}\s*(?:[₽$€₸]|руб(?:\.|л[а-я]*)?(?=[\s.,!]|$)|р\.(?=[\s.,!]|$)|usd\b|eur\b)|[$€₽]\s*\d/iu.test(text);
-    const sale = / (?:прода[ею]м?|продам|продажа|заказать|закажи(?:те)?|заказы|заказ от|принимаю заказы|предлагаю услуги|оказываю услуги|предлагаем услуги|оказываем услуги|ищем клиентов|сда[ею]м?|сдам|аренда|прайс|доставка|купить|купи(?:те)?|цен[аы] от|стоимость от|действует акция|распродажа|скидк[аиу]|sale|buy now|price list|on sale|for sale) /.test(words);
-    const solicitation = / (?:за подробностями|за деталями|для заказ[аов]+|по вопросам заказа|пишите|пиши|звоните|звони|обращайтесь|свяжитесь|оформляйте|успейте|записывайтесь|сделать заказ|напиши(?:те)?|жду в лс|ссылка на заказ|dm me|contact us|order now|book now) /.test(words);
-    const invite = / (?:подписывай(?:ся|тесь)|подпиши(?:сь|тесь)|вступай(?:те)?|присоединяй(?:ся|тесь)|переходи(?:те)?|заходи(?:те)?|регистрируй(?:ся|тесь)|join|subscribe|sign up) /.test(words);
-    const target = / (?:мой канал|мои каналы|наш канал|моя группа|наша группа|наш чат|мой чат|мой бот|наш бот|наш магазин|мой магазин|наш сайт|на канал|в канал|в группу|в наш чат|по ссылке|ссылка в профиле|по моей ссылке|my channel|our channel|my group|our group|our shop|the channel|the group) /.test(words) ||
-      /(?:https?:\/\/)?t\.me\/(?:\+|joinchat\/)[a-z\d_-]{6,}/iu.test(text);
-    const promo = / (?:промокод|реферальная ссылка|реферальный код|партнерская ссылка|скидка по коду|promo code|referral link|discount code) /.test(words);
-    const bonus = / (?:бонус(?:ы|ом)?|скидк[аиу]|получи(?:те)?|дарим|действует|активируй(?:те)?|используй(?:те)?|введи(?:те)?|применяй(?:те)?|по моему коду|по нашему коду|use code|get a bonus|claim your) /.test(words);
-    const recruiting = / (?:приглашаем на работу|требуются сотрудники|набираем сотрудников|подработка|заработ[а-я]+|пассивный доход|заработок|ищем курьеров|инвестиции) /.test(words);
+    const quotes = (entities || []).filter(entity => entity.type === "blockquote" || entity.type === "expandable_blockquote");
+    const visible = raw.split("");
+    for (const quote of quotes) visible.fill(" ", quote.offset, quote.offset + quote.length);
+    const text = normalizeModerationText(visible.join(""));
+    const words = " " + text.replace(/[\p{L}\p{N}]+/gu, normalizeMixedWord)
+      .replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
+    const adEntities = (entities || []).filter(entity => !quotes.some(quote =>
+      entity.offset >= quote.offset && entity.offset < quote.offset + quote.length));
+    const entityLinks = adEntities.flatMap(entity => entity.type === "text_link" && entity.url ? [entity.url] : []);
+    const linkText = [text, ...entityLinks].join(" ");
+    const link = adEntities.some(entity => entity.type === "url" || entity.type === "text_link") ||
+      /https?:\/\/|tg:\/\/|(?:^|[\s(])(?:www\.|(?:t\.me|telegram\.me|wa\.me|vk\.com|avito\.ru)\/)/iu.test(linkText);
+    const telegramLink = /(?:t\.me|telegram\.me)\/(?:\+|joinchat\/|[a-z][a-z\d_]{3,})|tg:\/\/(?:join|resolve)\?/i.test(linkText);
+    const directContact = adEntities.some(entity => ["mention", "email", "phone_number", "text_mention"].includes(entity.type)) ||
+      /(?:^|[\s(])@[a-z\d_]{4,}|(?:\+7|8)[\s(-]*\d{3}[\s)-]*\d{3}[\s-]*\d{2}[\s-]*\d{2}/iu.test(text) ||
+      / (?:в лс|в л с|в личку|в личные сообщения|в директ|в приват|по телефону|dm me|direct message) /.test(words);
+    const contact = link || directContact;
+    const price = /\d[\d., \u00a0]{0,14}\s*(?:[₽$€₸]|руб(?:\.|л[а-я]*)?(?!\p{L})|р(?!\p{L})|usd\b|eur\b)|[$€₽]\s*\d/iu.test(text) ||
+      / (?:цена|стоимость|оплата|зарплата) (?:от |до )?\d+ /.test(words);
 
-    if (promo && (bonus || invite || solicitation || price)) return "промокод или реферальное предложение";
-    if (invite && target && (contact || / (?:мой канал|наш канал|мой чат|наш чат|моя группа|наша группа|мой бот|наш бот|мой магазин|наш магазин|my channel|our channel) /.test(words))) return "продвижение канала, группы или магазина";
-    const offer = / (?:продам|продаю|предлагаю услуги|предлагаем услуги|оказываю услуги|оказываем услуги|принимаю заказы|ищем клиентов|сдам|сдаю) /.test(words);
-    if (sale && (price || ((contact || offer) && solicitation) ||
-        / (?:заказать по ссылке|купить по ссылке|по ссылке для заказа|принимаю заказы в личку|предлагаю услуги пишите) /.test(words))) return "коммерческое предложение";
-    if (recruiting && contact && (solicitation || invite || price)) return "реклама вакансии или заработка";
+    const offer = / (?:продаю|продаем|продам|продажа|куплю|скупаю|скупаем|выкупим|сдам|сдаю|сдаем|сниму|отдам|сделаю|изготовлю|доставлю|работаю на заказ|на заказ|принима(?:ю|ем) заказы|предлага(?:ю|ем) услуги|оказыва(?:ю|ем) услуги|помогу с|поможем с|услуги по|помощь с|ищем клиентов|частный мастер|доставка|аренда|распродажа|в наличии|прайс|скидк[аиу]|акция|готов(?:ый|ые) аккаунт[ыа]?|sale|for sale|buy now|price list) /.test(words);
+    const directOffer = / (?:продам|продаю|продаем|скупаю|скупаем|сдам|сдаю|сдаем|сделаю|доставлю|принима(?:ю|ем) заказы|предлага(?:ю|ем) услуги|оказыва(?:ю|ем) услуги|изготовлю|бесплатная доставка) /.test(words);
+    const order = / (?:за подробностями|за деталями|пишите|пиши|звоните|звони|обращайтесь|свяжитесь|оформляйте|успейте|записывайтесь|подробности|детали|связь|отклик|запись открыта|напиши(?:те)?|заказ(?:ать|ы)?|закажи(?:те)?|купи(?:ть|те)?|купить прямо сейчас|забрать|сделать заказ|в наличии|бронь|за интересом|dm me|contact us|order now|book now) /.test(words);
+    const invite = / (?:подписывай(?:ся|тесь)|подпиши(?:сь|тесь)|подписка на|вступай(?:те)?|вступить|присоединяй(?:ся|тесь)|присоединиться|переходи(?:те)?|заходи(?:те)?|загляни(?:те)?|регистрируй(?:ся|тесь)|регистрироваться|приглаша(?:ю|ем)|поддержите подпиской|join|subscribe|sign up) /.test(words);
+    const target = / (?:мой канал|мои каналы|наш канал|наш новый канал|мой новый канал|моя группа|наша группа|наш чат|мой чат|мой бот|наш бот|наш магазин|мой магазин|наш сайт|на канал|в канал|в группу|в наш чат|ссылка в профиле|ссылка на канал|ссылка на чат|my channel|our channel|my group|our group|our shop|the channel|the group) /.test(words);
+    const launch = / (?:создал(?:а)?|открыли?|запустил(?:а|и)?|стартовал(?:а)?|новый|новая|наш новый|мой новый) (?:тг |телеграм |telegram )?(?:канал|чат|группу|группа|магазин|проект|бота|бот|сервер) /.test(words);
+    const promo = / (?:промо ?код|промик|реферальная ссылка|реферальный код|партнерская ссылка|скидка по коду|promo code|referral link|discount code) /.test(words);
+    const incentive = / (?:бонус(?:ы|ом)?|скидк[аиу]|получи(?:те)?|дарим|действует|активируй(?:те)?|используй(?:те)?|введи(?:те)?|применяй(?:те)?|по моему коду|по нашему коду|подарок|розыгрыш|призы|гаранти[яией]|free bonus|use code|get a bonus|claim your) /.test(words);
+    const recruiting = / (?:приглашаем на работу|набираем в команду|нужны сотрудники|требуются сотрудники|набираем сотрудников|подработк[аиу]|заработ[а-я]+|пассивный доход|дополнительный доход|заработок|удаленная работа|работа удаленно|на удаленку|оплата за день|ищем курьеров|ищем менеджеров|вакансии?|инвестиции) /.test(words);
+    const marketing = /(?:^|[\s[])[#[]?(?:реклама|на правах рекламы|sponsored)(?=[\]\s.:!]|$)/iu.test(text);
+
+    // Обсуждение рекламы и запросы на рекомендацию могут содержать похожие слова.
+    const discussion = /^ (?:где|у кого|как|можно ли|кто знает где|подскажите где|кто продает) (?:можно |лучше )?(?:купить|заказать|продает|найти|обменять) /.test(words) ||
+      /^ (?:не |никогда не )?(?:ведитесь|переходите по подозрительным|покупайте у мошенников)|^ (?:это мошенники|внимание мошенники|осторожно мошенники|жалоба на рекламу|пример рекламы|запрещена реклама|реклама запрещена|почему это реклама) /.test(words);
+    if (discussion && !directOffer && !promo) return null;
+
+    if (promo && (incentive || invite || order || price || (contact && offer))) return "промокод или реферальное предложение";
+    const promote = / (?:подписывай(?:ся|тесь)|подпиши(?:сь|тесь)|вступай(?:те)?|вступить|присоединяй(?:ся|тесь)|регистрируй(?:ся|тесь)|регистрироваться|subscribe|join|sign up) /.test(words);
+    if ((promote && (telegramLink || (target && contact))) ||
+        (invite && target && (contact || / (?:мой|наш|моя|наша|my|our) /u.test(words))) ||
+        (invite && incentive && contact && / (?:розыгрыш|призы|подарок|бонус(?:ы)?) /.test(words)) ||
+        (launch && contact && (telegramLink || incentive || order))) return "продвижение канала, группы или магазина";
+    const standaloneOffer = /^ (?:продам|продаю|продаем|сдам|сдаю|сдаем|сделаю на заказ|принимаю заказы) \p{L}/u.test(words) &&
+      !/ (?:когда накоплю|если куплю|если решу|может быть|пока думаю|когда нибудь) /.test(words);
+    if ((offer && (price || (order && (contact || directOffer)))) || standaloneOffer ||
+        (directOffer && directContact) || (marketing && (offer || (contact && (invite || incentive || order))))) return "коммерческое предложение";
+    if (recruiting && (contact || price) && (order || invite || incentive || price)) return "реклама вакансии или заработка";
+    if (message.forward_origin?.type === "channel" && contact && (order || invite) && (incentive || launch)) {
+      return "пересланное рекламное объявление";
+    }
     return null;
   }
 
@@ -1330,29 +1328,32 @@ export default async function handler(req, res) {
     }).catch(() => null);
   }
 
-  async function runModeration(message, adsOnly = false) {
-    const chat = message.chat || {};
-    if (chat.type !== "group" && chat.type !== "supergroup") return false;
-    const from = message.from || {};
-    if (!from.id || from.is_bot || message.sender_chat || message.is_automatic_forward) return false;
-    const reason = findAdvertisement(message);
-    if (adsOnly && !reason) return false;
+  async function runModeration(message) {
+    const chat = message.chat;
+    const from = message.from;
+    if ((chat?.type !== "group" && chat?.type !== "supergroup") || !Number.isSafeInteger(from?.id) ||
+        from.is_bot || message.sender_chat || message.is_automatic_forward || !(message.text || message.caption)) return false;
+
     const chatId = String(chat.id);
-
-    // Админы не модерятся
-    if ((await isChatAdmin(chatId, from.id)) !== false) return false;
-
     const st = await stateRead();
     const cs = modChatState(st, chatId);
     if (!cs.enabled) return false;
-    if (reason && cs.adsEnabled !== false && await moderateAdvertisement(st, message, reason)) return true;
-    if (adsOnly) return false;
 
-    const text = message.text || message.caption || "";
-    const bad = modFindBadWord(text, cs.words);
-    if (!bad) return false;
+    // Если объявление также содержит грубость, засчитываем рекламу один раз.
+    const reason = cs.adsEnabled === false ? null : findAdvertisement(message);
+    const bad = reason ? null : modFindBadWord(visibleWords(message), cs.words);
+    if (!reason && !bad) return false;
+    if ((await isChatAdmin(chatId, from.id)) !== false) return false;
+    if (reason) return moderateAdvertisement(st, message, reason);
 
     const us = modUserState(cs, from.id);
+    const reference = message.media_group_id ? "album:" + message.media_group_id : "msg:" + message.message_id;
+    const recent = us.recentWords || [];
+    if (recent.includes(reference)) {
+      await deleteModeratedMessage(chatId, message.message_id);
+      return true;
+    }
+    us.recentWords = [...recent.slice(-29), reference];
     us.warn = (us.warn || 0) + 1;
     const warnCount = us.warn;
 
@@ -1964,7 +1965,7 @@ export default async function handler(req, res) {
 
   // ---------- Маршрутизация ----------
   let text = "";
-  if (update.message?.reply_to_message?.text?.startsWith("/xfind ") &&
+  if (update.message?.chat?.type === "private" && update.message.reply_to_message?.text?.startsWith("/xfind ") &&
       (update.message.audio || update.message.text?.startsWith("/xmusic"))) {
     await acceptMusicReply(update.message);
     return res.status(200).json({ ok: true });
@@ -1973,26 +1974,18 @@ export default async function handler(req, res) {
     await handleTrackChoice(update.callback_query);
     return res.status(200).json({ ok: true });
   }
-  if (update.edited_message) {
-    await runModeration(update.edited_message, true);
+  const incomingMessage = update.edited_message || update.message;
+  if (incomingMessage && await runModeration(incomingMessage)) {
     return res.status(200).json({ ok: true });
   }
-  if (update.message?.caption) {
-    if (await runModeration(update.message) || await handleEdit(update.message)) {
-      return res.status(200).json({ ok: true });
-    }
+  if (update.edited_message) return res.status(200).json({ ok: true });
+  if (update.message?.caption && await handleEdit(update.message)) {
+    return res.status(200).json({ ok: true });
   }
   if (update.message && update.message.text) {
     // Админ-команды (только для админов группы)
     const adminCmd = await handleAdminCommand(update.message);
     if (adminCmd) {
-      res.status(200).json({ ok: true });
-      return;
-    }
-
-    // Авто-модерация сообщений в группах (до остальных команд)
-    const moderated = await runModeration(update.message);
-    if (moderated) {
       res.status(200).json({ ok: true });
       return;
     }
