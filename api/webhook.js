@@ -1471,7 +1471,7 @@ export default async function handler(req, res) {
     if (!name) {
       await tgSend({
         text: MUSIC_PROMPT,
-        reply_markup: { force_reply: true, selective: true, input_field_placeholder: "Исполнитель — название" },
+        reply_markup: { force_reply: true, selective: true, input_field_placeholder: "Исполнитель и название трека" },
         reply_parameters: { message_id: message.message_id },
         message_thread_id: message.is_topic_message ? message.message_thread_id : undefined
       });
@@ -1728,8 +1728,14 @@ export default async function handler(req, res) {
       await sendTrackLink(exact[0], thread);
       return { handled: true };
     }
+    if (!exact.length && !channel) return { similar: tracks };
+    await sendTelegramChoices(exact.length ? exact : tracks, thread, exact.length > 0);
+    return { handled: true };
+  }
+
+  async function sendTelegramChoices(tracks, thread, exact) {
     const choices = new Map();
-    for (const track of exact.length ? exact : tracks) {
+    for (const track of tracks) {
       const label = [track.artist, track.title].filter(Boolean).join(" — ");
       const key = musicKey(label);
       if (!choices.has(key)) {
@@ -1738,11 +1744,10 @@ export default async function handler(req, res) {
       if (choices.size === 5) break;
     }
     await tgSend({
-      text: exact.length ? "Уточни, какой трек прислать." : "Нашёл похожие записи в Telegram. Выбери нужную.",
+      text: exact ? "Уточни, какой трек прислать." : "Нашёл похожие записи в Telegram. Выбери нужную.",
       message_thread_id: thread,
       reply_markup: { inline_keyboard: [...choices.values()] }
     });
-    return { handled: true };
   }
 
   async function musicFetch(url) {
@@ -1751,11 +1756,67 @@ export default async function handler(req, res) {
     return response.json();
   }
 
+  async function searchMusicReleases(name, query) {
+    const params = new URLSearchParams({ term: name, country: "US", media: "music", entity: "song", limit: "25" });
+    const url = "https://itunes.apple.com/search?" + params;
+    const cacheKey = "releases:" + query.full + "|" + query.artist;
+    const cached = musicSearchCache.get(cacheKey);
+    if (cached?.expires > Date.now()) return cached.tracks;
+
+    const response = await fetch(url, { headers: MUSIC_HEADERS, signal: AbortSignal.timeout(4500) });
+    if (!response.ok) throw new Error("Music release search HTTP " + response.status);
+    const data = await response.json();
+    if (!Array.isArray(data.results)) throw new Error("Unexpected music release response");
+
+    const matches = data.results.flatMap(item => {
+      if (item.kind !== "song" || typeof item.artistName !== "string" ||
+          typeof item.trackName !== "string" || !Number.isSafeInteger(item.trackId) ||
+          typeof item.trackViewUrl !== "string") return [];
+      let page;
+      try {
+        page = new URL(item.trackViewUrl);
+      } catch {
+        return [];
+      }
+      if (page.origin !== "https://music.apple.com" || page.searchParams.get("i") !== String(item.trackId)) return [];
+
+      const track = { artist: item.artistName, title: item.trackName, page: page.origin + page.pathname + "?i=" + item.trackId };
+      const score = trackMatch(query, track);
+      return score ? [{ ...track, score }] : [];
+    }).sort((a, b) => b.score - a.score);
+    const distinct = new Map();
+    for (const track of matches) {
+      const key = musicKey(track.artist) + "|" + musicKey(track.title);
+      if (track.score === matches[0].score && !distinct.has(key)) distinct.set(key, track);
+      if (distinct.size === 5) break;
+    }
+    const tracks = [...distinct.values()];
+    if (musicSearchCache.size >= 128) musicSearchCache.delete(musicSearchCache.keys().next().value);
+    musicSearchCache.set(cacheKey, { tracks, expires: Date.now() + 5 * 60 * 1000 });
+    return tracks;
+  }
+
+  async function sendReleaseMatches(tracks, thread, uploadFailed) {
+    const heading = uploadFailed ? "Нашёл трек, но отправить аудиофайл не удалось." :
+      "Нашёл в Apple Music. Полного аудиофайла для отправки в доступных источниках нет.";
+    const rows = tracks.map(track => [{
+      text: ([track.artist, track.title].join(" — ")).slice(0, 64),
+      url: track.page
+    }]);
+    const track = tracks[0];
+    const label = tracks.length === 1 ? "\n\n<b>" + escapeHtml(track.artist + " — " + track.title) + "</b>" : "";
+    if (tracks.length === 1) rows[0][0].text = "▶️ Открыть в Apple Music";
+    await tgSend({
+      text: heading + label, message_thread_id: thread,
+      reply_markup: { inline_keyboard: rows }
+    });
+  }
+
   async function sendAudioByName(message, input) {
     const source = input.match(/^@([a-zA-Z]\w{3,31})(?:\s+|$)/);
-    const name = input.slice(source?.[0].length || 0).trim();
-    const [artist, title] = name.split(/(?:\s+-\s+|\s*[–—]\s*)(.+)/s);
-    const query = {
+    let name = input.slice(source?.[0].length || 0).trim();
+    let [artist, title] = name.split(/(?:\s+-\s+|\s*[–—]\s*)(.+)/s);
+    let query = {
       title: musicKey(title || name),
       artist: title ? musicKey(artist) : "",
       full: musicKey(name),
@@ -1769,6 +1830,15 @@ export default async function handler(req, res) {
     }
 
     await say("🔎 Ищу: " + escapeHtml(name)).catch(() => null);
+    let releases;
+    if (!source && !title) {
+      releases = await searchMusicReleases(name, query).catch(() => undefined);
+      if (releases?.length === 1 && releases[0].score === 3) {
+        ({ artist, title } = releases[0]);
+        name = artist + " — " + title;
+        query = { ...query, artist: musicKey(artist), title: musicKey(title), reversed: musicKey(title + " " + artist) };
+      }
+    }
     if (await requestAccountTrack({ name, channel: source?.[1] }, thread).catch(() => false)) return;
     const telegram = await searchTelegramMusic(query, title || name, source?.[1], thread);
     if (telegram.handled) return;
@@ -1787,9 +1857,12 @@ export default async function handler(req, res) {
 
     if (!matches.length) {
       if (telegram.original) return sendTrackLink(telegram.original, thread);
-      const unavailable = telegram.unavailable || results.some(result => result.status === "rejected");
-      await say((unavailable ? "Часть каталогов сейчас недоступна. " : "") +
-        "Точного совпадения с доступным аудиофайлом не нашёл. Попробуй «/NovaAI Music Исполнитель — название».");
+      releases ??= await searchMusicReleases(name, query).catch(() => []);
+      if (releases.length) return sendReleaseMatches(releases, thread, false);
+      if (telegram.similar?.length) return sendTelegramChoices(telegram.similar, thread, false);
+      const unavailable = telegram.unavailable && results.every(result => result.status === "rejected");
+      await say(unavailable ? "Источники поиска сейчас недоступны. Попробуй ещё раз позже." :
+        "Проверил доступные источники. Точного совпадения не нашёл. Укажи исполнителя и название трека.");
       return;
     }
 
@@ -1811,6 +1884,8 @@ export default async function handler(req, res) {
       if (sent) return;
     }
     if (telegram.original) return sendTrackLink(telegram.original, thread);
+    releases ??= await searchMusicReleases(name, query).catch(() => []);
+    if (releases.length) return sendReleaseMatches(releases, thread, true);
     await say("Нашёл точное совпадение, но загрузить файл в Telegram не получилось. " +
       '<a href="' + escapeHtml(best[0].page) + '">Открыть трек в каталоге</a>.');
   }
