@@ -393,6 +393,7 @@ export default async function handler(req, res) {
 
   const chatId =
     (update.message && update.message.chat && update.message.chat.id) ||
+    update.edited_message?.chat?.id ||
     (update.callback_query && update.callback_query.message && update.callback_query.message.chat && update.callback_query.message.chat.id);
 
   if (!chatId) {
@@ -951,7 +952,18 @@ export default async function handler(req, res) {
         chat_id: chatId,
         user_id: userId,
         until_date: untilUnix,
-        permissions: { can_send_messages: false, can_send_media_messages: false, can_send_other_messages: false, can_add_web_page_previews: false }
+        permissions: {
+          can_send_messages: false,
+          can_send_audios: false,
+          can_send_documents: false,
+          can_send_photos: false,
+          can_send_videos: false,
+          can_send_video_notes: false,
+          can_send_voice_notes: false,
+          can_send_polls: false,
+          can_send_other_messages: false,
+          can_add_web_page_previews: false
+        }
       })
     }).catch(function () { return null; });
   }
@@ -1058,13 +1070,26 @@ export default async function handler(req, res) {
     if (sub === "on") {
       cs.enabled = true;
       await stateWrite(st);
-      await tgSend({ text: "🛡️ Модерация включена. Бот будет следить за запрещёнными словами." }).catch(function () { return null; });
+      await tgSend({ text: "🛡️ Модерация включена. Проверь настройки командой /NovaAI admin list." }).catch(function () { return null; });
       return { ok: true };
     }
     if (sub === "off") {
       cs.enabled = false;
       await stateWrite(st);
       await tgSend({ text: "🛡️ Модерация выключена." }).catch(function () { return null; });
+      return { ok: true };
+    }
+    if (sub === "ads") {
+      const setting = parts[1]?.toLowerCase();
+      if (setting === "on" || setting === "off") {
+        cs.adsEnabled = setting === "on";
+        await stateWrite(st);
+      }
+      const status = cs.adsEnabled === false ? "выключено" : "включено";
+      await tgSend({
+        text: "Распознавание рекламы " + status + (cs.enabled ? "." : ". Общая модерация чата выключена.") +
+          "\nКоманды: <code>/NovaAI admin ads on</code> и <code>/NovaAI admin ads off</code>."
+      }).catch(() => null);
       return { ok: true };
     }
     if (sub === "add") {
@@ -1095,8 +1120,10 @@ export default async function handler(req, res) {
       await tgSend({
         text: "🛡️ <b>Модерация " + (cs.enabled ? "включена" : "выключена") + "</b>\n\n" +
           "Бот автоматически следит за матом и грубостью (встроенный словарь).\n" +
+          "Распознавание рекламы " + (cs.adsEnabled === false ? "выключено" : "включено") + ".\n" +
           "Свои слова (" + cs.words.length + "):\n" + words +
-          "\n\nЭскалация: 2 предупреждения → мут 3 ч → бан 1 д → бан 7 д → бан 30 д → вечный."
+          "\n\nРеклама: предупреждение → мут 3 часа → бессрочный бан." +
+          "\nЗапрещённые слова: 2 предупреждения → мут 3 ч → бан 1 д → бан 7 д → бан 30 д → вечный."
       }).catch(function () { return null; });
       return { ok: true };
     }
@@ -1112,6 +1139,7 @@ export default async function handler(req, res) {
       if (userId) {
         const us = modUserState(cs, userId);
         us.warn = 0;
+        us.ads = 0;
         await stateWrite(st);
         await tgSend({ text: "🔄 Обнулил предупреждения пользователю " + userId + "." }).catch(function () { return null; });
         return { ok: true };
@@ -1143,6 +1171,7 @@ export default async function handler(req, res) {
       if (ok && ok.ok) {
         const us = modUserState(cs, userId);
         us.warn = 0;
+        us.ads = 0;
         await stateWrite(st);
         await tgSend({ text: "🔓 Разбанил пользователя " + userId + " и обнулил его предупреждения." }).catch(function () { return null; });
       } else {
@@ -1161,6 +1190,7 @@ export default async function handler(req, res) {
       await tgUnban(chatId, userId);
       const us = modUserState(cs, userId);
       us.warn = 0;
+      us.ads = 0;
       await stateWrite(st);
       await tgSend({ text: "🕊️ Помиловал " + userId + ": снял мут/бан и обнулил предупреждения." }).catch(function () { return null; });
       return { ok: true };
@@ -1169,7 +1199,8 @@ export default async function handler(req, res) {
       const list = [];
       for (const uid in (cs.users || {})) {
         const u = cs.users[uid];
-        if (u && u.warn) list.push("• <code>" + escapeHtml(uid) + "</code> — нарушений: " + u.warn);
+        if (u && (u.warn || u.ads)) list.push("• <code>" + escapeHtml(uid) + "</code> — реклама: " +
+          (u.ads || 0) + ", запрещённые слова: " + (u.warn || 0));
       }
       await tgSend({
         text: "🛡️ <b>Наказания в этом чате</b>\n\n" +
@@ -1181,7 +1212,9 @@ export default async function handler(req, res) {
     // Подсказка
     await tgSend({
       text: "🛡️ <b>Админ-модерация</b>\n\n" +
-        "Модерация включена автоматически: бот сам ловит мат и грубость.\n\n" +
+        "Модерация автоматически распознаёт рекламу, мат и грубость.\n\n" +
+        "• <code>/NovaAI admin ads on</code> — включить проверку рекламы\n" +
+        "• <code>/NovaAI admin ads off</code> — выключить проверку рекламы\n" +
         "• <code>/NovaAI admin off</code> — выключить авто-модерацию\n" +
         "• <code>/NovaAI admin on</code> — включить снова\n" +
         "• <code>/NovaAI admin add слово</code> — добавить своё слово\n" +
@@ -1194,17 +1227,116 @@ export default async function handler(req, res) {
         "• <code>/NovaAI admin pardon ID</code> — полное помилование (мут+бан+предупреждения)\n" +
         "• <code>/NovaAI admin warn ID</code> — обнулить предупреждения\n" +
         "• <code>/NovaAI admin reset</code> — сбросить свои слова и счётчики\n\n" +
-        "Эскалация: 1–2 раза предупреждение, 3-й — мут 3 часа, 4-й — бан 1 день, дальше 7/30 дней, потом вечный."
+        "Реклама: 1-й раз — предупреждение, 2-й — мут 3 часа, 3-й — бессрочный бан.\n" +
+        "Запрещённые слова: 1–2 — предупреждения, 3-й — мут 3 часа, дальше баны на 1, 7 и 30 дней и бессрочный."
     }).catch(function () { return null; });
     return { ok: true };
   }
 
-  // Проверка модерации обычного сообщения в группе
-  async function runModeration(message) {
+  function findAdvertisement(message) {
+    const raw = message.text || message.caption || "";
+    const text = raw.normalize("NFKC").toLowerCase().replace(/ё/g, "е").replace(/\p{Cf}/gu, "");
+    const words = " " + text.replace(/[^\p{L}\p{N}]+/gu, " ").trim() + " ";
+    // Прямые вопросы о покупке и просьбы посоветовать продавца часто встречаются в обычной переписке.
+    if (/^ (?:где|у кого|как|можно ли|кто знает где|подскажите где|кто продает) (?:можно |лучше )?(?:купить|заказать|продает|найти|обменять) /.test(words) &&
+        !/ (?:промокод|партнерская ссылка|скидка по коду) /.test(words)) return null;
+
+    const entities = message.text ? message.entities : message.caption_entities;
+    const contact = (entities || []).some(entity => ["url", "text_link", "mention", "email", "phone_number"].includes(entity.type)) ||
+      /https?:\/\/|(?:^|[\s(])(?:www\.|(?:t\.me|telegram\.me|wa\.me|vk\.com|avito\.ru)\/|@[a-z\d_]{4,})/iu.test(text) ||
+      / (?:в лс|в личку|в директ|в личные сообщения|по телефону|личные сообщения открыты|dm me|direct message) /.test(words);
+    const price = /\d[\d., ]{0,14}\s*(?:[₽$€₸]|руб(?:\.|л[а-я]*)?(?=[\s.,!]|$)|р\.(?=[\s.,!]|$)|usd\b|eur\b)|[$€₽]\s*\d/iu.test(text);
+    const sale = / (?:прода[ею]м?|продам|продажа|заказать|закажи(?:те)?|заказы|заказ от|принимаю заказы|предлагаю услуги|оказываю услуги|предлагаем услуги|оказываем услуги|ищем клиентов|сда[ею]м?|сдам|аренда|прайс|доставка|купить|купи(?:те)?|цен[аы] от|стоимость от|действует акция|распродажа|скидк[аиу]|sale|buy now|price list|on sale|for sale) /.test(words);
+    const solicitation = / (?:за подробностями|за деталями|для заказ[аов]+|по вопросам заказа|пишите|пиши|звоните|звони|обращайтесь|свяжитесь|оформляйте|успейте|записывайтесь|сделать заказ|напиши(?:те)?|жду в лс|ссылка на заказ|dm me|contact us|order now|book now) /.test(words);
+    const invite = / (?:подписывай(?:ся|тесь)|подпиши(?:сь|тесь)|вступай(?:те)?|присоединяй(?:ся|тесь)|переходи(?:те)?|заходи(?:те)?|регистрируй(?:ся|тесь)|join|subscribe|sign up) /.test(words);
+    const target = / (?:мой канал|мои каналы|наш канал|моя группа|наша группа|наш чат|мой чат|мой бот|наш бот|наш магазин|мой магазин|наш сайт|на канал|в канал|в группу|в наш чат|по ссылке|ссылка в профиле|по моей ссылке|my channel|our channel|my group|our group|our shop|the channel|the group) /.test(words) ||
+      /(?:https?:\/\/)?t\.me\/(?:\+|joinchat\/)[a-z\d_-]{6,}/iu.test(text);
+    const promo = / (?:промокод|реферальная ссылка|реферальный код|партнерская ссылка|скидка по коду|promo code|referral link|discount code) /.test(words);
+    const bonus = / (?:бонус(?:ы|ом)?|скидк[аиу]|получи(?:те)?|дарим|действует|активируй(?:те)?|используй(?:те)?|введи(?:те)?|применяй(?:те)?|по моему коду|по нашему коду|use code|get a bonus|claim your) /.test(words);
+    const recruiting = / (?:приглашаем на работу|требуются сотрудники|набираем сотрудников|подработка|заработ[а-я]+|пассивный доход|заработок|ищем курьеров|инвестиции) /.test(words);
+
+    if (promo && (bonus || invite || solicitation || price)) return "промокод или реферальное предложение";
+    if (invite && target && (contact || / (?:мой канал|наш канал|мой чат|наш чат|моя группа|наша группа|мой бот|наш бот|мой магазин|наш магазин|my channel|our channel) /.test(words))) return "продвижение канала, группы или магазина";
+    const offer = / (?:продам|продаю|предлагаю услуги|предлагаем услуги|оказываю услуги|оказываем услуги|принимаю заказы|ищем клиентов|сдам|сдаю) /.test(words);
+    if (sale && (price || ((contact || offer) && solicitation) ||
+        / (?:заказать по ссылке|купить по ссылке|по ссылке для заказа|принимаю заказы в личку|предлагаю услуги пишите) /.test(words))) return "коммерческое предложение";
+    if (recruiting && contact && (solicitation || invite || price)) return "реклама вакансии или заработка";
+    return null;
+  }
+
+  async function recordAdStrike(st, chatId, userId, message) {
+    const reference = message.media_group_id ? "album:" + message.media_group_id : "msg:" + message.message_id;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const cs = modChatState(st, chatId);
+      if (!cs.enabled || cs.adsEnabled === false) return null;
+      const user = modUserState(cs, userId);
+      const recent = user.recentAds || [];
+      if (recent.includes(reference)) return { duplicate: true };
+      user.ads = Math.min((user.ads || 0) + 1, 3);
+      user.recentAds = [...recent.slice(-29), reference];
+      try {
+        await stateWrite(st);
+        return { count: user.ads };
+      } catch (error) {
+        if (error.status !== 409 || attempt === 3) throw error;
+        await new Promise(resolve => setTimeout(resolve, 50 * (attempt + 1)));
+        st = await stateRead();
+      }
+    }
+  }
+
+  async function moderateAdvertisement(st, message, reason) {
+    const chatId = String(message.chat.id);
+    const user = message.from;
+    const result = await recordAdStrike(st, chatId, user.id, message);
+    if (!result) return false;
+    await deleteModeratedMessage(chatId, message.message_id);
+    if (result.duplicate) return true;
+
+    const thread = message.is_topic_message ? message.message_thread_id : undefined;
+    const notify = text => tgSend({ text, message_thread_id: thread }).catch(() => null);
+    const mention = '<a href="tg://user?id=' + user.id + '">' + escapeHtml(user.first_name || String(user.id)) + '</a>';
+    if (result.count === 1) {
+      await notify("⚠️ " + mention + ", предупреждение за рекламу (" + reason + "). За повтор — мут на 3 часа.");
+      return true;
+    }
+
+    const mute = result.count === 2;
+    if (mute && message.chat.type !== "supergroup") {
+      await notify("⚠️ " + mention + ", второе нарушение за рекламу. Telegram позволяет выдать трёхчасовой мут в супергруппе.");
+      return true;
+    }
+
+    const action = mute
+      ? await tgRestrict(chatId, user.id, Math.floor(Date.now() / 1000) + 3 * 60 * 60)
+      : await tgBan(chatId, user.id, 0);
+    if (!action?.ok || !(await action.json().catch(() => null))?.ok) {
+      await notify("⚠️ Не удалось применить наказание за рекламу к " + mention + ". Проверь права бота на ограничение участников.");
+      return true;
+    }
+
+    await notify(mute
+      ? "🔇 " + mention + ", повторная реклама. Мут на 3 часа. Следующее нарушение — бессрочный бан."
+      : "🚫 " + mention + ", третье нарушение за рекламу. Бан бессрочный.");
+    return true;
+  }
+
+  async function deleteModeratedMessage(chatId, messageId) {
+    if (!messageId) return;
+    await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/deleteMessage", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ chat_id: chatId, message_id: messageId })
+    }).catch(() => null);
+  }
+
+  async function runModeration(message, adsOnly = false) {
     const chat = message.chat || {};
     if (chat.type !== "group" && chat.type !== "supergroup") return false;
     const from = message.from || {};
-    if (!from || !from.id) return false;
+    if (!from.id || from.is_bot || message.sender_chat || message.is_automatic_forward) return false;
+    const reason = findAdvertisement(message);
+    if (adsOnly && !reason) return false;
     const chatId = String(chat.id);
 
     // Админы не модерятся
@@ -1213,6 +1345,8 @@ export default async function handler(req, res) {
     const st = await stateRead();
     const cs = modChatState(st, chatId);
     if (!cs.enabled) return false;
+    if (reason && cs.adsEnabled !== false && await moderateAdvertisement(st, message, reason)) return true;
+    if (adsOnly) return false;
 
     const text = message.text || message.caption || "";
     const bad = modFindBadWord(text, cs.words);
@@ -1262,14 +1396,7 @@ export default async function handler(req, res) {
       }).catch(function () { return null; });
     }
 
-    // Пробуем удалить сообщение (если бот админ — сработает; иначе проигнорируем)
-    if (message.message_id) {
-      await fetch("https://api.telegram.org/bot" + TELEGRAM_TOKEN + "/deleteMessage", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ chat_id: chatId, message_id: message.message_id })
-      }).catch(function () { return null; });
-    }
+    await deleteModeratedMessage(chatId, message.message_id);
 
     return true;
   }
@@ -1317,7 +1444,11 @@ export default async function handler(req, res) {
         sha: stateSha
       })
     });
-    if (!response.ok) throw new Error("Cannot save bot state: HTTP " + response.status);
+    if (!response.ok) {
+      const error = new Error("Cannot save bot state: HTTP " + response.status);
+      error.status = response.status;
+      throw error;
+    }
   }
 
   // ---------- /NovaAI Music ----------
@@ -1840,6 +1971,10 @@ export default async function handler(req, res) {
   }
   if (update.callback_query?.data?.startsWith("track:")) {
     await handleTrackChoice(update.callback_query);
+    return res.status(200).json({ ok: true });
+  }
+  if (update.edited_message) {
+    await runModeration(update.edited_message, true);
     return res.status(200).json({ ok: true });
   }
   if (update.message?.caption) {
