@@ -1,5 +1,5 @@
 import { getCache } from "@vercel/functions";
-import { createHash, randomBytes } from "node:crypto";
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 
 // ============================================================
 // /NovaAI Calculator: безопасный калькулятор с пошаговым решением
@@ -1812,6 +1812,126 @@ export default async function handler(req, res) {
     });
   }
 
+  function musicLibraryStorage() {
+    // Состояние бота может лежать в публичном репозитории. Названия и file_id шифруются.
+    const key = createHash("sha256").update("XINDEX music library v1\0").update(TELEGRAM_TOKEN).digest();
+    const scope = createHmac("sha256", key).update(String(chatId)).digest("hex");
+    return { key, scope, url: new URL("music-" + scope + ".json", stateUrl).href };
+  }
+
+  async function readMusicLibrary(storage) {
+    const response = await fetch(storage.url, { headers: stateHeaders, signal: AbortSignal.timeout(4500) });
+    if (response.status === 404) return { tracks: [], sha: undefined };
+    if (!response.ok) throw new Error("Cannot read music library: HTTP " + response.status);
+    const file = await response.json();
+    if (!file.sha || typeof file.content !== "string") throw new Error("Invalid music library response");
+
+    const encrypted = Buffer.from(JSON.parse(b64dec(file.content)).encrypted, "base64");
+    const decipher = createDecipheriv("aes-256-gcm", storage.key, encrypted.subarray(0, 12));
+    decipher.setAAD(Buffer.from(storage.scope));
+    decipher.setAuthTag(encrypted.subarray(12, 28));
+    const tracks = JSON.parse(Buffer.concat([decipher.update(encrypted.subarray(28)), decipher.final()]).toString("utf8"));
+    if (!Array.isArray(tracks)) throw new Error("Invalid music library");
+    return { tracks, sha: file.sha };
+  }
+
+  async function writeMusicLibrary(storage, tracks, sha) {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", storage.key, iv);
+    cipher.setAAD(Buffer.from(storage.scope));
+    const encryptedTracks = Buffer.concat([cipher.update(JSON.stringify(tracks), "utf8"), cipher.final()]);
+    const encrypted = Buffer.concat([iv, cipher.getAuthTag(), encryptedTracks]).toString("base64");
+    return fetch(storage.url, {
+      method: "PUT",
+      headers: { ...stateHeaders, "Content-Type": "application/json" },
+      body: JSON.stringify({ message: "Update music library", content: b64enc(JSON.stringify({ encrypted })), sha }),
+      signal: AbortSignal.timeout(5000)
+    });
+  }
+
+  async function storeMusicFile(track) {
+    const storage = musicLibraryStorage();
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const library = await readMusicLibrary(storage);
+      const index = library.tracks.findIndex(item =>
+        musicKey(item.artist) === musicKey(track.artist) && musicKey(item.title) === musicKey(track.title));
+      if (index >= 0) {
+        library.tracks[index] = track;
+      } else {
+        if (library.tracks.length >= 200) return "full";
+        library.tracks.push(track);
+      }
+      const response = await writeMusicLibrary(storage, library.tracks, library.sha);
+      if (response.ok) return "saved";
+      if (response.status !== 409 && !(response.status === 422 && !library.sha)) break;
+    }
+    return "failed";
+  }
+
+  async function handleMusicSave(message) {
+    const input = (message.text || message.caption || "").trim();
+    const command = input.match(/^\/music_save(?:@\w+)?(?:\s+([\s\S]+))?$/i);
+    if (!command) return false;
+
+    const thread = message.is_topic_message ? message.message_thread_id : undefined;
+    const say = async text => {
+      await tgSend({ text, message_thread_id: thread });
+      return true;
+    };
+    if (message.chat.type !== "private" && !await isChatAdmin(chatId, message.from?.id)) {
+      return say("Добавлять музыку в библиотеку группы могут администраторы.");
+    }
+
+    const attachment = message.audio || message.document ? message : message.reply_to_message;
+    const audio = attachment?.audio;
+    const document = attachment?.document;
+    const file = audio || (AUDIO_EXTENSION.test(document?.file_name || "") ? document : null);
+    if (!file?.file_id) {
+      return say("Перешли в этот чат аудиофайл и ответь на него: <code>/music_save Исполнитель — Название</code>.");
+    }
+    if (attachment.has_protected_content) {
+      return say("Для этого файла отключена пересылка.");
+    }
+
+    const filename = file.file_name?.replace(AUDIO_EXTENSION, "").trim() || "";
+    const metadata = command[1]?.trim() || audio?.title?.trim() || filename;
+    const [credit, name] = metadata.split(/(?:\s+-\s+|\s*[–—]\s*)(.+)/s);
+    const artist = (name ? credit : (audio?.performer || "")).trim().slice(0, 100);
+    const title = (name || metadata).trim().slice(0, 160);
+    if (!musicKey(title)) {
+      return say("Укажи название после команды <code>/music_save Исполнитель — Название</code>.");
+    }
+
+    const result = await storeMusicFile({ artist, title, fileId: file.file_id, kind: audio ? "audio" : "document" })
+      .catch(() => "failed");
+    if (result === "full") return say("В библиотеке этого чата уже 200 треков.");
+    if (result !== "saved") return say("Не удалось сохранить аудио в библиотеке. Попробуй ещё раз.");
+    return say("🎵 Сохранил в этом чате <b>" + escapeHtml([artist, title].filter(Boolean).join(" — ")) +
+      "</b>. Чтобы получить файл, напиши <code>/NovaAI Music " + escapeHtml([artist, title].filter(Boolean).join(" — ")) + "</code>.");
+  }
+
+  async function sendMusicFromLibrary(query, thread) {
+    const { tracks } = await readMusicLibrary(musicLibraryStorage());
+    const matches = tracks.map(track => ({ track, score: trackMatch(query, track) }))
+      .filter(match => match.score > 0).sort((a, b) => b.score - a.score);
+    if (!matches.length) return false;
+
+    const best = matches.filter(match => match.score === matches[0].score);
+    if (!query.artist && best.length > 1 && best[0].score === 2) {
+      const artists = best.slice(0, 5).map(({ track }) => escapeHtml(track.artist || "исполнитель не указан"));
+      await tgSend({ text: "В библиотеке есть несколько треков с таким названием. Уточни исполнителя.\n" +
+        artists.join(", "), message_thread_id: thread });
+      return true;
+    }
+
+    const track = best[0].track;
+    const fields = { chat_id: chatId, message_thread_id: thread };
+    const result = track.kind === "audio"
+      ? await telegramMusicRequest("sendAudio", { ...fields, audio: track.fileId, title: track.title.slice(0, 100), performer: track.artist || undefined })
+      : await telegramMusicRequest("sendDocument", { ...fields, document: track.fileId });
+    return Boolean(result?.ok);
+  }
+
   async function sendAudioByName(message, input) {
     const source = input.match(/^@([a-zA-Z]\w{3,31})(?:\s+|$)/);
     let name = input.slice(source?.[0].length || 0).trim();
@@ -1829,6 +1949,7 @@ export default async function handler(req, res) {
       return;
     }
 
+    if (!source && await sendMusicFromLibrary(query, thread).catch(() => false)) return;
     await say("🔎 Ищу: " + escapeHtml(name)).catch(() => null);
     let releases;
     if (!source && !title) {
@@ -2054,6 +2175,9 @@ export default async function handler(req, res) {
     return res.status(200).json({ ok: true });
   }
   if (update.edited_message) return res.status(200).json({ ok: true });
+  if (update.message && await handleMusicSave(update.message)) {
+    return res.status(200).json({ ok: true });
+  }
   if (update.message?.caption && await handleEdit(update.message)) {
     return res.status(200).json({ ok: true });
   }
