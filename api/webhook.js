@@ -1,5 +1,5 @@
 import { getCache, waitUntil } from "@vercel/functions";
-import { clipieConfigured, createClipie } from "../lib/clipie.mjs";
+import { clipieConfigured, createClipie } from "../lib/clipie.cjs";
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 
 // ============================================================
