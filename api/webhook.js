@@ -1,4 +1,5 @@
-import { getCache } from "@vercel/functions";
+import { getCache, waitUntil } from "@vercel/functions";
+import { clipieConfigured, createClipie } from "../lib/clipie.mjs";
 import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes } from "node:crypto";
 
 // ============================================================
@@ -514,6 +515,14 @@ export default async function handler(req, res) {
     return sj;
   }
 
+  function clipieMedia() {
+    return createClipie({
+      telegramToken: TELEGRAM_TOKEN, chatId, updateId: update.update_id,
+      say: tgSend, defer: waitUntil,
+      cache: getCache({ namespace: "xindex-clipie-" + TELEGRAM_TOKEN.split(":")[0] })
+    });
+  }
+
   async function handlePictures(message) {
     const msgText = message && message.text ? String(message.text) : "";
     const m = msgText.match(/^\/novaai\s+pictures?(?:\s+([\s\S]+))?$/i);
@@ -532,6 +541,7 @@ export default async function handler(req, res) {
       return { ok: true };
     }
 
+    if (clipieConfigured()) return clipieMedia().queue("image", prompt, message);
     await tgSend({ text: "🎨 Генерирую картинку…" }).catch(function () { return null; });
 
     // Русский запрос переводим на английский — так генератор понимает точнее
@@ -621,6 +631,7 @@ export default async function handler(req, res) {
       return { ok: true };
     }
 
+    if (clipieConfigured()) return clipieMedia().queue("video", prompt, message);
     if (!hasPollinationsKey()) {
       await tgSend({
         text: "🎬 <b>NovaAI Video</b>\n\n" +
@@ -686,7 +697,7 @@ export default async function handler(req, res) {
     }
 
     // Нужна приложенная картинка от пользователя
-    const photo = message && message.photo && message.photo.length ? message.photo[message.photo.length - 1] : null;
+    const photo = message.photo?.at(-1) || (clipieConfigured() ? message.reply_to_message?.photo?.at(-1) : null);
     if (!photo) {
       await tgSend({
         text: "✏️ Чтобы отредактировать картинку, <b>прикрепи её к сообщению</b> вместе с командой:\n" +
@@ -695,6 +706,7 @@ export default async function handler(req, res) {
       return { ok: true };
     }
 
+    if (clipieConfigured()) return clipieMedia().queue("image", prompt, message, photo);
     if (!hasPollinationsKey()) {
       await tgSend({
         text: "✏️ Редактирование картинок требует API-ключ (бесплатно без ключа Pollinations редактирование не работает).\n\n" +
@@ -2166,6 +2178,10 @@ export default async function handler(req, res) {
     await acceptMusicReply(update.message);
     return res.status(200).json({ ok: true });
   }
+  if (update.callback_query?.data?.startsWith("clp:")) {
+    await clipieMedia().callback(update.callback_query);
+    return res.status(200).json({ ok: true });
+  }
   if (update.callback_query?.data?.startsWith("track:")) {
     await handleTrackChoice(update.callback_query);
     return res.status(200).json({ ok: true });
@@ -2187,6 +2203,15 @@ export default async function handler(req, res) {
     if (adminCmd) {
       res.status(200).json({ ok: true });
       return;
+    }
+
+    if (/^\/novaai\s+clipie\s*$/i.test(update.message.text)) {
+      await tgSend({
+        text: clipieConfigured()
+          ? "Clipie подключён. Команды: /NovaAI Pictures, /NovaAI Video и /NovaAI Edit."
+          : "Для Clipie ещё нужен действующий ключ в настройках бота."
+      });
+      return res.status(200).json({ ok: true });
     }
 
     // Режим музыки — проверяем раньше, чтобы /NovaAI Music не ушёл в Wikipedia

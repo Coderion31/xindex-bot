@@ -88,33 +88,23 @@ Windows-приложение XINDEX Music получает название и �
 
 ### NovaAI Pictures / Video / Edit
 
-Мультимедиа через [Pollinations](https://pollinations.ai).
+- `/NovaAI Pictures лес зимой` — создаёт изображение и отправляет его как фото.
+- `/NovaAI Video кот идёт по снегу` — создаёт пятисекундный видеофайл без звука через Clipie.
+- `/NovaAI Edit добавь луну` — меняет приложенное фото. С Clipie команду можно отправить и ответом на сообщение с фото.
+- `/NovaAI Clipie` — показывает, задан ли ключ Clipie в настройках бота.
 
-**Картинки** (`/NovaAI Pictures`) работают и без ключа:
-- переводит русский запрос на английский: `лес зимой` → `forest in winter`
-- бот шлёт «Генерирую…», ждёт картинку и присылает файлом с подписью
-- бесплатный режим: картинки с водяным знаком `pollinations.ai`, размером 512px, с троттлингом
+Если задание Clipie ещё выполняется, бот показывает кнопку «Проверить Clipie». Команды доступны всем пользователям без оплаты через Telegram. Стоимость каждой генерации списывается с баланса владельца в Clipie.
 
-**Видео** (`/NovaAI Video`) и **редактирование** (`/NovaAI Edit`) требуют API-ключ:
-- `/NovaAI Video <опиши>` — текст → короткое MP4 (например, `google/veo-3.1-fast`)
-- `/NovaAI Edit <что изменить>` — приложи фото и напиши, что поменять (работает через `/v1/images/edits`)
-- без ключа бот честно объяснит, что нужно добавить `POLLINATIONS_KEY`
+#### Как настроить Clipie
 
-Примеры:
+1. Создай рабочий ключ с префиксом `clp_live_` в [Clipie Dev Console](https://platform.clipie.ai/console).
+2. Сохрани ключ в Vercel как секрет `CLIPIE_API_KEY` для Production и опубликуй новый деплой.
 
-```
-/NovaAI Pictures лес зимой
-/NovaAI Video кот идёт по снегу
-/NovaAI Edit добавь луну   ← с приложенным фото
-```
+По умолчанию для изображений используется `seedream-5`, для видео — `seedance-2.5`. При необходимости задай `CLIPIE_MAX_USD`, чтобы ограничить максимальную стоимость одной генерации.
 
-### Переменная POLLINATIONS_KEY (для видео/редактирования)
+#### Pollinations
 
-Без ключа работают только картинки (с водяным знаком). Чтобы включить видео, редактирование и картинки без знака лучшего качества:
-
-1. Зарегистрируйся на [enter.pollinations.ai](https://enter.pollinations.ai/keys) и создай secret key (`sk_...`).
-2. Добавь переменную `POLLINATIONS_KEY` в Vercel (Environment Variables проекта xindex-bot).
-3. Готово: `/NovaAI Video`, `/NovaAI Edit` заработают, `/NovaAI Pictures` станет качественнее.
+При отсутствии настроенного ключа Clipie эти команды используют [Pollinations](https://pollinations.ai). Для режима с ключом создай его на [enter.pollinations.ai](https://enter.pollinations.ai/keys) и добавь секрет `POLLINATIONS_KEY` в Vercel. Ключ требуется для видео и редактирования.
 
 ### NovaAI Calculator
 
@@ -154,6 +144,8 @@ Windows-приложение XINDEX Music получает название и �
 | `FORWARD_TO_CHAT_ID` | Чат назначения для сообщений из лички | ID группы или канала |
 | `STATE_REPO` | Репозиторий с файлом `state.json` | `Coderion31/xindex-bot-state` |
 | `GITHUB_STATE_TOKEN` | Доступ на чтение и запись Contents в репозитории состояния | Секрет Vercel |
+| `CLIPIE_API_KEY` | Рабочий ключ Clipie для генерации изображений и видео | Секрет Vercel |
+| `CLIPIE_MAX_USD` | Необязательный предел стоимости одной генерации Clipie в долларах | Переменная Vercel |
 | `POLLINATIONS_KEY` | Ключ сервиса генерации медиа | Секрет Vercel |
 | `GAMES_URL` | Ссылка на сервис игр | `https://example.com/games` |
 | `MUSIC_DEVICE_HASH` | SHA-256 ключа подключённого Windows-клиента | Вывод `python music-client/device.py` |
